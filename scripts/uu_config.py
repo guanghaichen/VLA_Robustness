@@ -12,7 +12,7 @@ from openpi.training import data_loader
 from openpi.training import optimizer
 from openpi.training.weight_loaders import CheckpointWeightLoader
 
-ROOT = Path(os.environ.get('UU_ROOT', '/data/wulin/uu/2'))
+ROOT = Path(os.environ.get('UU_ROOT', Path(__file__).resolve().parents[1]))
 NAME = 'pi05_libero_lora_uu'
 
 def get_config(*, steps=20, exp_name='smoke', init='pi05_base', resume=False, batch_size=1,

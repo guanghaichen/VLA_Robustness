@@ -1,0 +1,48 @@
+双机分工与代码同步
+
+训练机：ssh 3090_wulin，/data/wulin/uu/2，conda uu。
+推理机：ssh 4090，/media/asus/1070ecbd-49b3-49fc-a60e-1a5d109d9f55/cgh/VLA_Robustness，conda uu。
+仓库：git@github.com:guanghaichen/VLA_Robustness.git，main 分支。
+两机各有独立 Deploy Key，用户为两把密钥均启用了写权限。
+私钥、SSH 配置、机器参数在 configs/local/ 下，不进入 Git。
+
+同步代码（任意一台）：
+  git status
+  git add scripts configs docs README.txt .gitignore
+  git commit -m '描述改动'
+  git pull --rebase
+  git push
+另一台执行 git pull --ff-only 后运行 python scripts/configure_host.py。
+有未提交改动时先检查并提交；不要直接覆盖。大型模型、数据和结果不进入 Git。
+上游代码分别在 code/openpi、code/LIBERO、code/LIBERO-plus，版本见 README.txt。
+项目配置脚本会应用本项目记录的 Torch 2.7 和训练缓存兼容补丁。
+
+机器配置（configs/local/machine.sh，未跟踪）：
+  UU_CONDA_BASE=/home/asus/miniconda3   # 3090 用 /data/wulin/miniconda3
+  UU_DEFAULT_GPU=0                    # 3090 默认 2
+  UU_DEFAULT_EGL_GPU=0                # 3090 默认 2
+
+原版 LIBERO 推理（四个 suite 各一个任务，完整 rollout）：
+  bash scripts/eval_libero.sh libero --out results/libero_my_run
+Plus camera 推理（四个 suite 各一个相机扰动任务）：
+  bash scripts/eval_libero.sh libero_plus --out results/camera_my_run
+仅检查渲染：在以上命令后加 --render-only。
+自训 LoRA checkpoint：加 --lora --checkpoint /本机/检查点目录/步数。
+--all 执行所选 suite 的全部任务，每任务只取第一个初始状态；不等于多轮论文评测。
+标准原版四个 suite 共40任务，Plus camera 共1599任务。
+--suites libero_spatial --max-tasks 1 可只检查一个任务。
+不要复用已有 episodes.jsonl 的输出目录，避免混合结果。
+运行后保存 run_config、selected_tasks、episodes、summary、初始图与双相机视频。
+
+手动启用环境：
+  export UU_BENCHMARK=libero           # 或 libero_plus
+  source scripts/env.sh
+不要在同一个 Python 进程里混用两个 libero 包；两者命名空间相同。
+独立推理服务：python scripts/serve_uu.py --port 8002。
+
+推理机仅需 pi05_libero，默认不下载 pi05_base 或训练数据。
+  python scripts/download_weights_parallel.py --models pi05_libero
+  python scripts/download_assets.py
+权重按公开 GCS manifest 校验大小/MD5；Plus ZIP 校验官方记录 SHA256。
+完整模型约12.44GB，Plus ZIP约6.40GB，GPU Python依赖约4GB。
+这些是源文件体积，重试、缓存和解压会改变流量及磁盘占用。

@@ -1,3 +1,4 @@
+import argparse
 import base64
 import concurrent.futures
 import hashlib
@@ -8,7 +9,7 @@ import subprocess
 import time
 from range_download import download_range
 
-ROOT = Path('/data/wulin/uu/2')
+ROOT = Path(__file__).resolve().parents[1]
 CHUNK = 64 * 1024 * 1024
 META = ROOT / 'configs/sources'
 
@@ -39,7 +40,11 @@ def part_download(job):
     download_range(url, start, end, target)
     print('PART', target.name, size, flush=True)
 
-for name in ('pi05_libero', 'pi05_base'):
+parser = argparse.ArgumentParser()
+parser.add_argument('--models', nargs='+', choices=['pi05_libero', 'pi05_base'], default=['pi05_libero', 'pi05_base'])
+parser.add_argument('--workers', type=int, default=12)
+args = parser.parse_args()
+for name in args.models:
     listing = json.loads((META / f'gcs_{name}.json').read_text())
     files, jobs = [], []
     for item in listing['items']:
@@ -47,7 +52,11 @@ for name in ('pi05_libero', 'pi05_base'):
         dest.parent.mkdir(parents=True, exist_ok=True)
         size = int(item['size'])
         if dest.exists() and dest.stat().st_size == size:
-            continue
+            with dest.open('rb') as src:
+                digest = hashlib.file_digest(src, 'md5').digest()
+            if not item.get('md5Hash') or base64.b64encode(digest).decode() == item['md5Hash']:
+                continue
+            raise RuntimeError('Existing model MD5 mismatch: ' + str(dest))
         partial = dest.with_name(dest.name + '.partial')
         offset = partial.stat().st_size if partial.exists() else 0
         parts = []
@@ -58,7 +67,7 @@ for name in ('pi05_libero', 'pi05_base'):
             jobs.append((source_url(name, item), start, end, part))
         files.append((dest, partial, parts, size, item.get('md5Hash')))
     print('START', name, len(jobs), 'ranges', flush=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
         list(pool.map(part_download, jobs))
     for dest, partial, parts, size, md5 in files:
         with partial.open('ab') as out:

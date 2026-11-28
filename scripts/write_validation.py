@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 
-ROOT = Path('/data/wulin/uu/2')
+ROOT = Path(__file__).resolve().parents[1]
 
 def training(logs, total, checkpoint):
     rows = []

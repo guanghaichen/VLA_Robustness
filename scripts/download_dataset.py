@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 
-ROOT = Path('/data/wulin/uu/2')
+ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
 parser.add_argument('--full', action='store_true', help='Download every episode, retaining the smoke selection.')
 args = parser.parse_args()

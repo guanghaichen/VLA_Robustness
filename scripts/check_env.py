@@ -15,7 +15,7 @@ import openpi
 import libero
 import libero.libero as libero_core
 
-root = Path(os.environ.get('UU_ROOT', '/data/wulin/uu/2'))
+root = Path(os.environ.get('UU_ROOT', Path(__file__).resolve().parents[1]))
 packages = ['openpi', 'libero', 'lerobot', 'jax', 'jaxlib', 'torch', 'numpy', 'mujoco', 'robosuite', 'wand', 'scikit-image']
 result = {'python': sys.version, 'executable': sys.executable, 'host': platform.node(),
           'packages': {name: md.version(name) for name in packages},

@@ -17,8 +17,17 @@ import libero.libero as libero_core
 
 root = Path(os.environ.get('UU_ROOT', Path(__file__).resolve().parents[1]))
 packages = ['openpi', 'libero', 'lerobot', 'jax', 'jaxlib', 'torch', 'numpy', 'mujoco', 'robosuite', 'wand', 'scikit-image']
+def package_version(name):
+    try:
+        return md.version(name)
+    except md.PackageNotFoundError:
+        if name == 'libero':
+            repo = Path(libero_core.__file__).resolve().parents[2]
+            return 'source@' + __import__('subprocess').check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+        raise
+
 result = {'python': sys.version, 'executable': sys.executable, 'host': platform.node(),
-          'packages': {name: md.version(name) for name in packages},
+          'packages': {name: package_version(name) for name in packages},
           'jax_devices': [str(x) for x in jax.devices()],
           'cuda_visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES'),
           'libero_import': libero_core.__file__, 'openpi_import': openpi.__file__}

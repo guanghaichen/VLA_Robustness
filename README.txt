@@ -1,5 +1,8 @@
 π0.5 / LIBERO-Plus 课题工作区
-位置：3090_wulin:/data/wulin/uu/2
+训练：3090_wulin:/data/wulin/uu/2
+推理：4090:/media/asus/1070ecbd-49b3-49fc-a60e-1a5d109d9f55/cgh/VLA_Robustness
+代码仓库：git@github.com:guanghaichen/VLA_Robustness.git
+双机用法及同步说明：docs/TWO_SERVERS.txt
 
 进入环境
   ssh 3090_wulin
@@ -8,12 +11,13 @@
 
 Conda 环境名：uu（Python 3.11.18）。代码以 editable 方式安装。
 主要版本：JAX 0.5.3、PyTorch 2.7.1、NumPy 1.26.4、MuJoCo 2.3.7、robosuite 1.4.0。
-脚本默认使用物理 GPU 2；切换整条推理链路可使用：
+机器参数在 configs/local/machine.sh，3090 默认 GPU 2，4090 默认 GPU 0。
+在 3090 切换整条推理链路可使用：
   CUDA_VISIBLE_DEVICES=3 MUJOCO_EGL_DEVICE_ID=3 bash scripts/eval_camera.sh
 环境、训练与评测验证记录见 results/ 和 logs/。短程验证不代表训练收敛或全量 benchmark 成绩。
 
 目录约定
-  code/         固定版本的 OpenPI 与 LIBERO-Plus 源码
+  code/         固定版本的 OpenPI、LIBERO、LIBERO-Plus 源码（按机器角色安装）
   models/       官方 pi05_base / pi05_libero 原始权重，不写训练产物
   data/         真实 LIBERO LeRobot 数据；训练验证子集的说明与 episode 清单
   assets/       LIBERO-Plus 官方资源、原始 ZIP、本地原生库、训练归一化资源
@@ -42,7 +46,10 @@ batch size=1，action horizon=10，输出 LIBERO 7 维动作。使用真实图�
   UU_FULL_DATASET=1 bash scripts/train_smoke.sh --steps 30000 --exp-name libero_lora_full \
       --init pi05_base --batch-size 1 --warmup-steps 1000 --learning-rate 5e-5
 
-camera 代表性闭环推理
+原版 LIBERO 代表性闭环推理（推理机已安装原版代码）
+  bash scripts/eval_libero.sh libero --out results/libero_pretrained_new
+
+Plus camera 代表性闭环推理
   bash scripts/eval_camera.sh --out results/camera_pretrained_new
 
 默认从四个 LIBERO-Plus 任务集各选一个 camera 扰动实例，覆盖不同难度。
@@ -72,6 +79,8 @@ WebSocket 推理服务（仅在需要分离模型与环境进程时启动）
 来源与版本
   OpenPI: https://github.com/Physical-Intelligence/openpi
     commit 215abfb217dbac7d5f1273282331b9b1866c0479
+  LIBERO: https://github.com/Lifelong-Robot-Learning/LIBERO
+    commit f78abd68ee283de9f9be3c8f7e2a9ad60246e95c
   LIBERO-Plus: https://github.com/sylvestf/LIBERO-plus
     commit 4976dc30028e805ff8094b55501d532c48fec182
   LeRobot: OpenPI 官方锁定 commit 0cf864870cf29f4738d3ade893e6fd13fbd7cdb5
@@ -92,7 +101,7 @@ WebSocket 推理服务（仅在需要分离模型与环境进程时启动）
   assets/compiler-runtime 仅提供所需 C++ 运行库，避免将整个 conda lib 注入系统命令。
   独立服务先加载 Arrow，再加载 OpenPI 原生模块，已验证 WebSocket 请求与动作返回。
 
-本次实际验收结果
+3090 的 2026-11-27 实际验收结果
   π0.5 base 起点 LoRA：20 步，checkpoint 在 smoke_base/19；600 步 camera 闭环无异常，任务未成功。
   LIBERO expert 起点 LoRA：20 步 + 续训 2 步，checkpoint 在 smoke_libero/21；camera 任务 1/1 成功。
   官方 LIBERO expert：四个任务集代表性 camera 测试 3/4 成功。

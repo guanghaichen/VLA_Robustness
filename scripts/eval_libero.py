@@ -63,6 +63,7 @@ def main():
     import libero.libero as imported_libero
     expected = ROOT / 'code' / ('LIBERO-plus' if plus else 'LIBERO') / 'libero/libero'
     assert Path(imported_libero.__file__).resolve().parent == expected.resolve(), imported_libero.__file__
+    args.env_seed = None if plus else args.seed
     args.benchmark = variant
     args.libero_module = str(imported_libero.__file__)
     args.project_commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
@@ -125,6 +126,8 @@ def main():
         default_limit = (700 if item['suite'] == 'libero_10' else 600) if plus else standard_limits[item['suite']]
         limit = args.max_steps if args.max_steps is not None else default_limit
         try:
+            if not plus:
+                env.seed(args.seed)
             env.reset()
             obs = env.set_init_state(initial_states[0])
             for _ in range(args.settle_steps):

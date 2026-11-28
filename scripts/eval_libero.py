@@ -46,6 +46,7 @@ def main():
     parser.add_argument('--all', action='store_true', help='Evaluate all selected suite tasks, one trial each.')
     parser.add_argument('--suites', default='libero_spatial,libero_object,libero_goal,libero_10')
     parser.add_argument('--max-tasks', type=int, default=4)
+    parser.add_argument('--trial-index', type=int, default=0, help='Initial-state index; Plus camera tasks usually have only index 0.')
     parser.add_argument('--max-steps', type=int, default=None, help='Override only for a shorter smoke check.')
     variant = os.environ.get('UU_BENCHMARK', 'libero_plus')
     if variant not in ('libero', 'libero_plus'):
@@ -122,14 +123,16 @@ def main():
         frames, latencies, action_plan = [], [], collections.deque()
         success, steps, error, first_actions = False, 0, None, None
         started = time.time()
-        standard_limits = {'libero_spatial': 220, 'libero_object': 280, 'libero_goal': 300, 'libero_10': 520}
+        standard_limits = {'libero_spatial': 220, 'libero_object': 280, 'libero_goal': 300, 'libero_10': 520, 'libero_90': 400}
         default_limit = (700 if item['suite'] == 'libero_10' else 600) if plus else standard_limits[item['suite']]
         limit = args.max_steps if args.max_steps is not None else default_limit
         try:
             if not plus:
                 env.seed(args.seed)
             env.reset()
-            obs = env.set_init_state(initial_states[0])
+            if not 0 <= args.trial_index < len(initial_states):
+                raise ValueError(f'Trial index {args.trial_index} is unavailable; task has {len(initial_states)} initial states')
+            obs = env.set_init_state(initial_states[args.trial_index])
             for _ in range(args.settle_steps):
                 obs, _, _, _ = env.step([0.] * 6 + [-1.])
             element = observation(obs, task_prompt)
@@ -163,7 +166,7 @@ def main():
         if frames:
             video = out / 'videos' / f'{number:04d}_{item["suite"]}_{item["id"]}_{"success" if success else "failure"}.mp4'
             imageio.mimwrite(video, frames, fps=10)
-        row = dict(item, prompt=task_prompt, checkpoint=args.checkpoint, success=success, steps=steps,
+        row = dict(item, prompt=task_prompt, trial_index=args.trial_index, checkpoint=args.checkpoint, success=success, steps=steps,
                    policy_calls=len(latencies), action_shape=[10, 7] if first_actions else None,
                    inference_seconds=latencies, wall_seconds=time.time() - started,
                    first_actions=first_actions, error=error, video=str(video) if video else None)
@@ -177,7 +180,7 @@ def main():
                'checkpoint': args.checkpoint, 'total': len(rows),
                'successes': sum(r['success'] for r in rows),
                'success_rate': sum(r['success'] for r in rows) / len(rows) if rows else None,
-               'benchmark': variant, 'trial_index': 0,
+               'benchmark': variant, 'trial_index': args.trial_index,
                'full_camera_benchmark': plus and args.all and len(rows) == 1599 and args.max_steps is None,
                'all_selected_tasks': args.all and args.max_steps is None,
                'render_only': args.render_only, 'camera_task_counts': counts,

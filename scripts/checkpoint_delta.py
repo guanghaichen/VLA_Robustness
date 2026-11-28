@@ -79,7 +79,7 @@ else:
     with np.load(bundle/'updates.npz', allow_pickle=False) as updates:
         for entry in manifest['entries']:
             path = tuple(entry['path'])
-            array = updates[entry['update']].view(ml_dtypes.bfloat16) if 'update' in entry else base[path]
+            array = updates[entry['update']].view(ml_dtypes.bfloat16).reshape(entry['shape']) if 'update' in entry else base[path]
             assert list(array.shape) == entry['shape'] and digest(array) == entry['sha256'], path
             restored[path] = array
     checkpoint.mkdir(parents=True)

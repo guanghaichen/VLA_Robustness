@@ -1,0 +1,34 @@
+3090 训练目录说明（2026-11-28）
+根目录：/data/wulin/uu/2
+环境：uu，环境本体位于 /data/wulin/miniconda3/envs/uu。
+
+code/：OpenPI 和 LIBERO-Plus 官方代码，版本已固定。当前尚未在此目录安装原版 LIBERO。
+scripts/：本课题的训练、续训、camera 评测、模型服务、下载和检查入口。
+models/（约24GB）：原始 pi05_base 与官方 pi05_libero expert 权重。
+checkpoints/（约11GB）：本机微调产物，含 params、train_state（优化器/步数）和 assets（归一化统计）。
+data/（约802MB）：40个任务各一条真实示范，共6632帧；尚非完整训练集。
+assets/（约16GB）：LIBERO-Plus 网格、材质与XML；原始压缩包；3090专用EGL、ImageMagick和C++运行库。
+configs/：依赖锁定、环境导出、LIBERO路径、训练episode清单及官方资源校验元数据。
+configs/local/：本机私有配置和GitHub部署密钥，已排除Git跟踪。
+logs/：训练loss、续训、推理和环境检查日志；setup_history保留安装诊断历史。
+results/：评测summary.json、episodes.jsonl、初始图像和MP4；diagnostics是早期诊断试跑。
+docs/：验收记录、上游兼容补丁和本说明。
+cache/（约9.5GB）：uv/Hugging Face/JAX/Numba等可重建缓存。
+tmp/：临时下载与中间文件，当前为空。
+.git/：本地代码版本记录。代码快照已提交；目标GitHub仓库待用户建立后绑定。
+README.txt：当前命令与验收结果入口。
+
+当前两个验证checkpoint：
+checkpoints/pi05_libero_lora_uu/smoke_base/19：从pi05_base起训20步。
+checkpoints/pi05_libero_lora_uu/smoke_libero/21：从官方LIBERO expert微调20步并续训2步。
+目录编号从0开始，因此19对应20个优化步，21对应22个优化步。
+它们用于短程链路验证，尚未进行正式收敛训练。
+
+正式准备训练时：原始权重看models，训练数据看data，自己的训练成果看checkpoints，推理表现看results。
+详细验收以docs/VALIDATION.txt和results/validation_summary.json为准。
+
+两机分工计划：3090训练；4090推理，目录为
+/media/asus/1070ecbd-49b3-49fc-a60e-1a5d109d9f55/cgh/VLA_Robustness。
+代码、配置模板与补丁通过用户名下GitHub私有仓库同步；权重、数据、缓存和私钥不纳入Git。
+4090的机器路径、GPU选择和原生库配置需单独适配，不能直接沿用3090的EGL 570库。
+4090目前因关机无法继续验证；恢复后继续依赖/权重校验与原版LIBERO、LIBERO-Plus camera闭环检查。

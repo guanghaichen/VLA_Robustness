@@ -68,3 +68,12 @@ scripts/check_checkpoint.py 可用于原样文件复制时生成SHA256清单；�
 更新包记录目标推理参数的全部摘要，底座不一致时校验会失败，避免静默混用。
 恢复的模型与原始checkpoint按OpenPI推理时使用的BF16参数逐项相同；不保留FP32优化状态。
 原版支持 --suites libero_90；--trial-index 可选择已有初始状态（Plus camera一般只有0）。
+
+在新目录克隆本项目后，上游源码按记录的版本重新获取：
+  python scripts/setup_code.py
+  python scripts/configure_host.py
+  # 训练机只需：python scripts/setup_code.py --repos openpi LIBERO-plus
+安装Python依赖分别使用 configs/requirements-openpi.lock.txt 与 requirements-libero.txt，
+并 editable 安装 code/openpi 与其 packages/openpi-client；本次两台均已安装完成。
+上游 code/ 不直接纳入本项目Git，使用固定版本和跟踪的兼容补丁/配置脚本重现。
+后续自定义模块放 scripts/；如果修改上游源码，需把对应补丁提交到本项目仓库，另一台再应用。

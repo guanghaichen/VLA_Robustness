@@ -50,6 +50,21 @@ Plus camera 推理（四个 suite 各一个相机扰动任务）：
 训练 checkpoint 传给推理机时，只需 params/ 与 assets/（归一化统计）。
 train_state/ 留在 3090 用于续训，推理机的精简副本不能用于断点续训。
 本次副本位置：checkpoints/from_3090/smoke_libero_22/21，完成22个优化步骤。
-两机用 scripts/check_checkpoint.py 为文件生成 SHA256 清单并逐文件比对。
-清单在 results/checkpoint_source_manifest.json 与 results/checkpoint_import_manifest.json。
+本次只传参数更新包，在4090复用官方底座重建，全部71组BF16推理参数逐项校验。
+重建结果：checkpoints/from_3090/smoke_libero_22/21/IMPORT_PROVENANCE.json。
+scripts/check_checkpoint.py 可用于原样文件复制时生成SHA256清单；重建后用参数摘要证明等价。
 源模型是 LIBERO expert 初始化的短程 LoRA 验证，不能当成已收敛的新模型。
+
+紧凑参数同步（代码先经Git同步，传输包作为模型产物单独传输）：
+  # 3090，先 source scripts/env.sh
+  JAX_PLATFORMS=cpu python scripts/checkpoint_delta.py export \
+    --checkpoint checkpoints/pi05_libero_lora_uu/smoke_libero/21 \
+    --bundle checkpoints/exports/my_run_delta
+  # 将整个 my_run_delta/ 目录传到4090的 checkpoints/imports/。
+  # 4090，先 source scripts/env.sh；--checkpoint 指定尚不存在的新目录：
+  JAX_PLATFORMS=cpu python scripts/checkpoint_delta.py import \
+    --bundle checkpoints/imports/my_run_delta --checkpoint checkpoints/from_3090/my_run
+  # --base 默认 models/pi05_libero；base初始化训练应在两机明确换成 models/pi05_base。
+更新包记录目标推理参数的全部摘要，底座不一致时校验会失败，避免静默混用。
+恢复的模型与原始checkpoint按OpenPI推理时使用的BF16参数逐项相同；不保留FP32优化状态。
+原版支持 --suites libero_90；--trial-index 可选择已有初始状态（Plus camera一般只有0）。

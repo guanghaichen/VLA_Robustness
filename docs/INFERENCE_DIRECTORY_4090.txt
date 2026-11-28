@@ -1,0 +1,31 @@
+4090 工作目录说明（2026-11-28）
+根目录：/media/asus/1070ecbd-49b3-49fc-a60e-1a5d109d9f55/cgh/VLA_Robustness
+Conda 环境在 /home/asus/miniconda3/envs/uu，名称 uu。
+
+code/：三个独立上游仓库，OpenPI 模型代码、原版 LIBERO 仿真、LIBERO-Plus 扰动仿真。
+  版本固定在 configs/upstream.json；项目包装脚本和补丁通过本项目 GitHub 仓库同步。
+  原版与 Plus 都使用 libero 包名，scripts/env.sh 按 UU_BENCHMARK 选择其中一个。
+models/pi05_libero/：官方 LIBERO expert（约12.44GB），原始权重和归一化统计。
+  推理机不下载 pi05_base，也不放训练输出到 models/。
+assets/：官方 Plus assets.zip、解压的 libero-plus/、本地 ImageMagick 原生库和下载的 deb。
+  4090 使用匹配本机驱动的系统 EGL，没有复制3090的旧版本驱动库。
+checkpoints/from_3090/smoke_libero_22/21/：3090短程微调结果的推理副本。
+  从官方底座和参数更新重建，逐项校验 BF16 推理参数。IMPORT_PROVENANCE.json 记录来源。
+  不包含优化器，不能作为训练断点；完整训练断点留在3090。
+checkpoints/imports/：约82.5MB的参数更新包、完整参数摘要清单和归一化统计。
+configs/：通用依赖锁文件、上游版本、权重元数据、训练episode清单。
+  local/ 是本机路径、专用GitHub部署密钥和SSH配置，不进入Git。
+  libero/ 与 libero_original/ 是本机两套仿真路径配置，不进入Git。
+  environment.yml 与 requirements-resolved.txt 是本机实际环境快照，不跨机覆盖。
+scripts/：训练与推理入口、资源下载、环境检查、checkpoint传输/验证与验收汇总。
+  eval_libero.sh libero：原版；eval_libero.sh libero_plus 或 eval_camera.sh：Plus camera。
+logs/：安装、下载、渲染与闭环推理日志；中断或失败的安装尝试也保留用于排查。
+results/：环境报告、渲染初始图、逐任务JSON、双相机MP4及总验收JSON。
+  render_* 是纯渲染检查；libero_pretrained_4090 与 camera_pretrained_4090 是官方模型闭环测试。
+  camera_finetuned_4090 是3090微调结果的跨机推理测试。
+cache/：uv、OpenPI tokenizer、JAX编译等可重建缓存；不是模型或训练产物。
+data/：推理机无需示范数据，此目录作为仿真配置的数据占位目录。
+tmp/：本项目临时文件；docs/：说明、历史验证报告和补丁。
+
+Git只同步项目脚本、依赖配置、补丁和文档，不跟踪权重、资源、数据、缓存、结果或密钥。
+双机使用方法见 docs/TWO_SERVERS.txt；验收结论见 docs/INFERENCE_4090.txt。

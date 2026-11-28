@@ -13,3 +13,5 @@
 /configs/environment.yml
 /configs/requirements-resolved.txt
 /configs/conda-explicit.txt
+/configs/libero/
+/configs/libero_upstream_head.txt

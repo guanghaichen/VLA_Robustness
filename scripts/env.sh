@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Source this file before every project command.
+export UU_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source /data/wulin/miniconda3/etc/profile.d/conda.sh
+conda activate uu
+export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+export HF_HOME="$UU_ROOT/cache/huggingface"
+export HF_LEROBOT_HOME="$UU_ROOT/data/lerobot"
+export OPENPI_DATA_HOME="$UU_ROOT/cache/openpi"
+export UV_CACHE_DIR="$UU_ROOT/cache/uv"
+export PIP_CACHE_DIR="$UU_ROOT/cache/pip"
+export XDG_CACHE_HOME="$UU_ROOT/cache"
+export MPLCONFIGDIR="$UU_ROOT/cache/matplotlib"
+export NUMBA_CACHE_DIR="$UU_ROOT/cache/numba"
+export TORCH_HOME="$UU_ROOT/cache/torch"
+export CUDA_CACHE_PATH="$UU_ROOT/cache/cuda"
+export TRITON_CACHE_DIR="$UU_ROOT/cache/triton"
+export TMPDIR="$UU_ROOT/tmp"
+export LIBERO_CONFIG_PATH="$UU_ROOT/configs/libero"
+export WANDB_MODE=disabled
+export WANDB_DIR="$UU_ROOT/logs/wandb"
+export MUJOCO_GL=egl
+export PYOPENGL_PLATFORM=egl
+export LD_LIBRARY_PATH="$UU_ROOT/assets/nvidia-egl/lib:$UU_ROOT/assets/system/usr/lib/x86_64-linux-gnu:$UU_ROOT/assets/compiler-runtime"
+export __EGL_VENDOR_LIBRARY_FILENAMES="$UU_ROOT/assets/nvidia-egl/10_nvidia.json"
+export MAGICK_CONFIGURE_PATH="$UU_ROOT/assets/system/etc/ImageMagick-6"
+export MAGICK_HOME="$UU_ROOT/assets/system"
+export MAGICK_CODER_MODULE_PATH="$UU_ROOT/assets/system/usr/lib/x86_64-linux-gnu/ImageMagick-6.9.10/modules-Q16/coders"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-2}"
+export MUJOCO_EGL_DEVICE_ID="${MUJOCO_EGL_DEVICE_ID:-2}"
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+export XLA_PYTHON_CLIENT_MEM_FRACTION="${XLA_PYTHON_CLIENT_MEM_FRACTION:-0.85}"
+export JAX_COMPILATION_CACHE_DIR="$UU_ROOT/cache/jax"
+export OMP_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=4
+export MKL_NUM_THREADS=4
+export TOKENIZERS_PARALLELISM=false
+export PYTHONPATH="$UU_ROOT/scripts:$UU_ROOT/code/openpi:$UU_ROOT/code/LIBERO-plus${PYTHONPATH:+:$PYTHONPATH}"
+cd "$UU_ROOT"

@@ -1,0 +1,9 @@
+# Compatible with the pinned OpenPI Python 3.11 / NumPy 1.26 environment.
+robosuite==1.4.0
+bddl==1.0.1
+gym==0.25.2
+easydict==1.13
+wand==0.6.13
+scikit-image==0.25.2
+future==1.0.0
+matplotlib==3.10.3

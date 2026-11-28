@@ -1,0 +1,15 @@
+/configs/local/
+/code/
+/models/
+/assets/
+/data/
+/checkpoints/
+/results/
+/logs/
+/cache/
+/tmp/
+**/__pycache__/
+*.py[cod]
+/configs/environment.yml
+/configs/requirements-resolved.txt
+/configs/conda-explicit.txt

@@ -48,7 +48,7 @@ if lib.is_dir():
             (lib/(stem+'.so')).symlink_to(versions[-1].name)
 # Finish the tokenizer download only after checking the canonical manifest.
 partial = ROOT/'cache/openpi/big_vision/paligemma_tokenizer.model.partial'
-meta = ROOT/'configs/sources/tokenizer_metadata.json'
+meta = ROOT/'configs/tokenizer_metadata.json'
 if partial.exists() and meta.exists():
     info = json.loads(meta.read_text())
     assert partial.stat().st_size == int(info['size'])

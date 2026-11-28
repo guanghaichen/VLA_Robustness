@@ -16,3 +16,7 @@
 /configs/libero/
 /configs/libero_upstream_head.txt
 /configs/libero_original/
+
+# macOS metadata
+.DS_Store
+._*

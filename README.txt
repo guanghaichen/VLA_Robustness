@@ -109,3 +109,13 @@ WebSocket 推理服务（仅在需要分离模型与环境进程时启动）
   这属于真实数据短程验证，尚未跑 30,000 步收敛训练或全部 1,599 个 camera 任务。
   详细结果见 docs/VALIDATION.txt 与 results/validation_summary.json。
   新实验请使用新的 --exp-name；保留现有目录时使用 --resume，不覆盖验证 checkpoint。
+
+4090 的 2026-11-28 实际验收结果
+  原版 LIBERO：四个 suite 各一个任务，3/4 成功，四个闭环均无异常。
+  Plus camera：四个 suite 各一个相机扰动任务，4/4 成功，四个闭环均无异常。
+  3090 expert 起点短程 LoRA（22步）：跨机同步后 camera 1/1 成功。
+  传输约82.5MB参数更新，在4090复用官方底座重建；全部71组BF16推理参数与3090逐项一致。
+  稳态动作块推理中位数约74–78ms，输出shape=(10,7)，每5步重新规划；不包含首次调用。
+  这些是代表性链路检查，不是完整benchmark成绩或收敛训练结果。
+  详细验收见 docs/INFERENCE_4090.txt、results/inference_validation.json。
+  4090各文件夹说明见 docs/INFERENCE_DIRECTORY_4090.txt；双机操作见 docs/TWO_SERVERS.txt。

@@ -15,7 +15,7 @@ results/：评测summary.json、episodes.jsonl、初始图像和MP4；diagnostic
 docs/：验收记录、上游兼容补丁和本说明。
 cache/（约9.5GB）：uv/Hugging Face/JAX/Numba等可重建缓存。
 tmp/：临时下载与中间文件，当前为空。
-.git/：本地代码版本记录。代码快照已提交；目标GitHub仓库待用户建立后绑定。
+.git/：本地代码版本记录，已绑定 git@github.com:guanghaichen/VLA_Robustness.git；两机均可读写。
 README.txt：当前命令与验收结果入口。
 
 当前两个验证checkpoint：
@@ -27,8 +27,13 @@ checkpoints/pi05_libero_lora_uu/smoke_libero/21：从官方LIBERO expert微调20
 正式准备训练时：原始权重看models，训练数据看data，自己的训练成果看checkpoints，推理表现看results。
 详细验收以docs/VALIDATION.txt和results/validation_summary.json为准。
 
-两机分工计划：3090训练；4090推理，目录为
+双机分工已配置并验收：3090训练；4090推理，目录为
 /media/asus/1070ecbd-49b3-49fc-a60e-1a5d109d9f55/cgh/VLA_Robustness。
 代码、配置模板与补丁通过用户名下GitHub私有仓库同步；权重、数据、缓存和私钥不纳入Git。
 4090的机器路径、GPU选择和原生库配置需单独适配，不能直接沿用3090的EGL 570库。
-4090目前因关机无法继续验证；恢复后继续依赖/权重校验与原版LIBERO、LIBERO-Plus camera闭环检查。
+4090的uu环境、原版LIBERO和Plus camera推理均已验收：原版代表任务3/4成功，Plus camera代表任务4/4成功，运行异常均为0。
+3090的expert起点LoRA（22步）在4090跨机推理1/1成功；全部71组BF16推理参数校验一致。
+checkpoints/exports/smoke_libero_22_delta/ 保存约82.5MB的参数更新与归一化统计，用于跨机重建推理副本。
+优化器和FP32训练状态仍保留在本机原始checkpoint，续训使用原始checkpoint。
+configs/local/machine.sh 保存本机Conda和默认GPU参数；原版与Plus各自使用单独的LIBERO路径配置。
+4090验收见 docs/INFERENCE_4090.txt，4090目录说明见 docs/INFERENCE_DIRECTORY_4090.txt，双机操作见 docs/TWO_SERVERS.txt。

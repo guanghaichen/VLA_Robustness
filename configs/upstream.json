@@ -1,0 +1,18 @@
+{
+  "openpi": {
+    "url": "https://github.com/Physical-Intelligence/openpi",
+    "commit": "215abfb217dbac7d5f1273282331b9b1866c0479"
+  },
+  "LIBERO": {
+    "url": "https://github.com/Lifelong-Robot-Learning/LIBERO",
+    "commit": "f78abd68ee283de9f9be3c8f7e2a9ad60246e95c"
+  },
+  "LIBERO-plus": {
+    "url": "https://github.com/sylvestf/LIBERO-plus",
+    "commit": "4976dc30028e805ff8094b55501d532c48fec182"
+  },
+  "lerobot": {
+    "url": "https://github.com/huggingface/lerobot",
+    "commit": "0cf864870cf29f4738d3ade893e6fd13fbd7cdb5"
+  }
+}

@@ -1,0 +1,36 @@
+LIBERO-Plus π0.5 full evaluation
+
+The four released perturbed suites contain 2,402 Spatial, 2,518 Object,
+2,591 Goal and 2,519 Long variants. Run each once from released state 0,
+in suite and registry order. Report the rollout-weighted overall score, the
+unweighted mean across the seven categories, and counts and rates by suite,
+category, difficulty and their intersections. LIBERO-90 is outside this run.
+
+Use the official OpenPI JAX pi05_libero checkpoint, the project's uu
+environment and frozen sources in configs/upstream.json. Load the variant
+through the LIBERO-Plus environment wrapper, with its actual BDDL language
+instruction (including the shipped Language rewrites). Moving the camera,
+starting the robot elsewhere or adding sensor noise does not append
+filename metadata to the language. Keep both RGB cameras, no-op settle 10,
+replan 5, denoise 10, horizons 220/280/300/520, and 256 px images rotated 180
+degrees then resized with padding to 224 as in the original run. Seed
+Python/NumPy and the environment with 7 per case, and carry JAX policy
+randomness within each suite from key 0. Record all versions and the
+registry digest. No videos or image frames are stored.
+
+Run with bash scripts/eval_libero_plus_benchmark.sh --out <absolute-dir>.
+Add --resume to replay any uncommitted case, keeping the prior outcomes
+and the policy random state. Summary is written only after all 10,030
+published case IDs are present exactly once. Exceptions interrupt the run
+and are recorded outside the episode journal.
+
+To queue after an original run, use python3 scripts/queue_libero_plus.py
+--after <original-result-dir> --out <plus-result-dir>. This waits on the
+original evaluator's lock, checks its 2,000 unique rollouts and then runs
+Plus. The queue accepts the same directories when restarted after an
+interruption, and stores its status in queue.json.
+
+Published protocol: https://github.com/sylvestf/LIBERO-plus#-evaluation
+Prompt ambiguity: https://github.com/sylvestf/LIBERO-plus/issues/65
+The reported 84.4% full benchmark result has no public exact matching
+evaluator and environment lock. Treat it as a comparison reference.

@@ -3,7 +3,8 @@
 环境：uu，Python 3.11.18，JAX 0.5.3，PyTorch 2.7.1，NumPy 1.26.4，MuJoCo 2.3.7，robosuite 1.4.0。
 GPU BF16、原生 ImageMagick、Python 包兼容检查通过。
 原版 LIBERO 四个 suite 与 LIBERO-90、Plus camera 四个 suite 的代表场景渲染通过。
-官方 pi05_libero 权重全部按原始 GCS 大小与 MD5 校验；Plus 资源 ZIP 的 SHA256 校验通过。
+当时权重按原始GCS大小及可用MD5校验；部分GCS大分片不提供MD5。Plus资源ZIP的SHA256校验通过。
+2026-11-29正式评测启动时补充全文件CRC32C核验，详见新评测目录的weights_verification.json。
 两机分别以独立 Deploy Key 对 GitHub main 分支读写；私钥和机器路径配置不进入仓库。
 
 libero_pretrained_4090：任务 4 个，成功 3 个，异常 0，策略调用 168 次。

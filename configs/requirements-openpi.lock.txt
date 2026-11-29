@@ -82,7 +82,7 @@ dill==0.3.8
     # via
     #   datasets
     #   multiprocess
-dm-control==1.0.14
+dm-control==1.0.24
     # via gym-aloha
 dm-env==1.6
     # via dm-control
@@ -185,7 +185,7 @@ google-resumable-media==2.7.2
     # via google-cloud-storage
 googleapis-common-protos==1.70.0
     # via google-api-core
-gym-aloha==0.1.1
+gym-aloha==0.1.5
     # via openpi
 gymnasium==0.29.1
     # via
@@ -286,7 +286,7 @@ msgpack==1.1.0
     #   flax
     #   openpi-client
     #   orbax-checkpoint
-mujoco==2.3.7
+mujoco==3.2.3
     # via
     #   dm-control
     #   gym-aloha

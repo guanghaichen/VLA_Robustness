@@ -31,6 +31,10 @@ result = {'python': sys.version, 'executable': sys.executable, 'host': platform.
           'jax_devices': [str(x) for x in jax.devices()],
           'cuda_visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES'),
           'libero_import': libero_core.__file__, 'openpi_import': openpi.__file__}
+pins = json.loads((root / 'configs/simulation_versions.json').read_text())['packages']
+for name, version in pins.items():
+    assert md.version(name) == version, (name, md.version(name), version)
+result['simulation_version_policy'] = pins
 assert any(x.platform == 'gpu' for x in jax.devices()), 'JAX GPU backend unavailable'
 a = jnp.ones((128, 128), dtype=jnp.bfloat16)
 b = jax.jit(lambda x: x @ x)(a)

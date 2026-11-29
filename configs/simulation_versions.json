@@ -1,0 +1,12 @@
+{
+  "environment": "uu",
+  "packages": {
+    "mujoco": "3.2.3",
+    "robosuite": "1.4.1",
+    "numpy": "1.26.4",
+    "gym-aloha": "0.1.5",
+    "dm-control": "1.0.24"
+  },
+  "reason": "One shared simulator version on both servers; native simulator versions match pinned OpenPI original-LIBERO reference. gym-aloha and dm-control are updated together to permit MuJoCo 3.x.",
+  "reference_openpi_commit": "215abfb217dbac7d5f1273282331b9b1866c0479"
+}

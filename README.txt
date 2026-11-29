@@ -10,7 +10,7 @@
   source scripts/env.sh
 
 Conda 环境名：uu（Python 3.11.18）。代码以 editable 方式安装。
-主要版本：JAX 0.5.3、PyTorch 2.7.1、NumPy 1.26.4、MuJoCo 2.3.7、robosuite 1.4.0。
+主要版本：JAX 0.5.3、PyTorch 2.7.1、NumPy 1.26.4、MuJoCo 3.2.3、robosuite 1.4.1。
 机器参数在 configs/local/machine.sh，3090 默认 GPU 2，4090 默认 GPU 0。
 在 3090 切换整条推理链路可使用：
   CUDA_VISIBLE_DEVICES=3 MUJOCO_EGL_DEVICE_ID=3 bash scripts/eval_camera.sh
@@ -86,7 +86,7 @@ WebSocket 推理服务（仅在需要分离模型与环境进程时启动）
   LeRobot: OpenPI 官方锁定 commit 0cf864870cf29f4738d3ade893e6fd13fbd7cdb5
   数据：https://huggingface.co/datasets/physical-intelligence/libero
   权重原始来源：gs://openpi-assets/checkpoints/pi05_base 和 pi05_libero
-  下载优先使用魔搭传输镜像，hf-mirror/GCS 作为后备；每个权重文件校验官方 GCS 大小和 MD5。
+  下载优先使用魔搭传输镜像，hf-mirror/GCS 作为后备；每个权重文件校验官方 GCS 大小和 CRC32C；提供 MD5 的对象另行校验 MD5。
   传输镜像：wmhchMS/pi05-libero-offcial、hairuoliu/pi05_base。
   LIBERO-Plus assets.zip 校验官方 LFS SHA256：
     96764a4bfbdaea98d4411598caeab235458318fe0f549611b93d1a323027b3cf
@@ -119,3 +119,15 @@ WebSocket 推理服务（仅在需要分离模型与环境进程时启动）
   这些是代表性链路检查，不是完整benchmark成绩或收敛训练结果。
   详细验收见 docs/INFERENCE_4090.txt、results/inference_validation.json。
   4090各文件夹说明见 docs/INFERENCE_DIRECTORY_4090.txt；双机操作见 docs/TWO_SERVERS.txt。
+
+统一环境与原版LIBERO正式评测（2026-11-29）
+  两机都使用原有uu环境，仿真版本按configs/simulation_versions.json固定。
+  本次取消并删除了临时uu_libero环境；没有另建训练/推理环境。
+  上一节2026-11-27/28的验证结果是历史记录，其原仿真依赖2.3.7/1.4.0保留在当时结果JSON内。
+  环境资料核对及84.4%基线证据范围见docs/ENVIRONMENT_AUDIT_20261129.txt。
+  正式原版LIBERO（40任务x50回合）：
+    bash scripts/eval_libero_benchmark.sh --out results/my_libero_2000
+  中断后同一命令追加--resume，按任务边界恢复并保留中断尝试。
+  使用官方Task.language、seed7、等待10步、replan5、NFE10和原版suite步数上限。
+  默认保存失败回合与每任务第一回合视频；--video-mode all可保存全部视频。
+  episodes.jsonl保存全部回合，progress.json实时进度，summary.json仅在所有唯一回合完成后生成。

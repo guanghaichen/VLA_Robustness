@@ -1,0 +1,53 @@
+仿真环境核对与统一（2026-11-29）
+
+用户要求：3090、4090均仅维护既有uu环境；MuJoCo与robosuite版本统一，不另建仿真环境。
+本项目统一版本：Python3.11、NumPy1.26.4、MuJoCo3.2.3、robosuite1.4.1。
+兼容依赖：gym-aloha0.1.5、dm-control1.0.24。
+gym-aloha0.1.1原先要求MuJoCo<3.0，不能留下与3.2.3矛盾的依赖元数据；因此随之升级。
+版本唯一校验入口是configs/simulation_versions.json；check_env.py和正式评测入口均会检查。
+两机的原环境清单已保存到configs/local/env_backups/20261129_before_simulation_unify/。
+机器相关环境快照保留在configs/environment.yml、requirements-resolved.txt（不进入Git）。
+本次临时创建的uu_libero已经停止并删除，仅保留取消过程日志到logs/setup_history/。
+
+1. 当前任务直接参考：OpenPI原版LIBERO
+源码commit：215abfb217dbac7d5f1273282331b9b1866c0479。
+examples/libero/requirements.txt明确为MuJoCo3.2.3、robosuite1.4.1。
+https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/libero/requirements.txt
+原参考的独立客户端使用Python3.8、NumPy1.22.4。按用户单环境要求，本项目保留Python3.11与NumPy1.26.4兼容JAX；不声称整个Python依赖与参考客户端逐字相同。
+模型：官方pi05_libero，JAX0.5.3、PyTorch2.7.1，checkpoint按GCS原始大小/CRC32C核验，有MD5的对象另做MD5校验。
+控制：seed7，每任务初始状态0..49，稳定等待10步，replan5，NFE10，预测10x7动作。
+任务顺序0；Spatial/Object/Goal/Long上限分别220/280/300/520步。
+图像：仿真256，两路相机旋转180度，PIL双线性resize_with_pad到224；语言使用原版Task.language。
+每个suite独立policy RNG种子0，suite内连续；每任务50回合，四个suite共2000。
+中断按整个任务恢复，保留中断尝试，恢复模型和环境随机数状态；正式汇总每个(suite,task,trial)仅一次。
+
+2. 84.4%来源核对：InternVLA-A1.5
+论文：https://arxiv.org/html/2607.04988v1，Table6列出pi0.5 Total84.4、Camera78.4。
+公开代码固定快照：Sage-PhysicalAI/InternVLA-A-series@e6fc904f9edbfb14532e97095fc2372202517f76。
+evaluation/LIBERO-plus/README.md与run_eval_libero_plus.sh明确MuJoCo3.2.3、robosuite1.4.0、NumPy1.24.4。
+Plus脚本默认seed7、稳定10步、replan8；其模型服务环境文档写Python3.11、CUDA12.8、PyTorch2.10。
+https://github.com/Sage-PhysicalAI/InternVLA-A-series/blob/e6fc904f9edbfb14532e97095fc2372202517f76/evaluation/LIBERO-plus/README.md
+公开pi05后端使用LeRobot/PyTorch的PI05Policy，不是本项目使用的OpenPI/JAX后端。
+这些是当前公开代码提供的运行设置；没有找到与论文84.4这一行直接绑定的完整依赖锁、原始逐回合日志及唯一checkpoint散列，不能认定整套环境已被完全核实。
+
+3. 84.4%来源核对：RynnVLA-Latent
+论文：https://arxiv.org/html/2610.34356v2，Table5采用相同的pi0.5七维分项，总分84.4。
+公开代码快照：alibaba-damo-academy/RynnVLA-Latent@c67e6ff4f299f59459c5deb1c6f86b2451f5eec4。
+其requirements及README明确不随代码安装LIBERO仿真器，需用户另行安装上游LIBERO/robosuite/MuJoCo。
+没有发现对应LIBERO仿真器精确版本锁，也没有对应pi0.5基线的完整评测入口。
+README：https://github.com/alibaba-damo-academy/RynnVLA-Latent/blob/c67e6ff4f299f59459c5deb1c6f86b2451f5eec4/README.md
+requirements：https://github.com/alibaba-damo-academy/RynnVLA-Latent/blob/c67e6ff4f299f59459c5deb1c6f86b2451f5eec4/requirements.txt
+两篇论文七维基线数值相同，只能确认共同报告/采用这组数值，不能当作两次独立环境复现实测。
+
+4. 社区资料的证据范围
+https://github.com/sylvestf/LIBERO-plus/issues/57 报告官方pi05_libero总分84.2、Camera67.3，但没有完整环境锁。
+https://github.com/sylvestf/LIBERO-plus/issues/65 的配对camera实验报告MuJoCo3.2.3、robosuite1.4.0、JAX0.5.3。
+该issue说明语言是否保留view/initstate后缀显著影响成绩，不能仅对照84%左右的总分宣称复现一致。
+
+结论：当前2000回合按原版LIBERO直接参考固定3.2.3/1.4.1，且两机完全统一。
+未来Plus继续使用同一套固定环境；与论文公开Plus设置1.4.0的差别、语言/步数/重规划设置必须显式记录。
+不将84.4论文表格和某个公开安装文件自动视作已证实的一一对应关系。
+
+完整性记录补充：官方pi05_libero共16个对象，其中6个GCS composite大对象仅提供CRC32C而没有MD5。
+此前文档中“全部文件MD5”用词不准确；正式评测改为16/16大小与CRC32C核验，10/16附加MD5核验。
+下载脚本对已有文件和新下载文件也采用同样规则，不再以大小相等跳过缺失MD5的对象。

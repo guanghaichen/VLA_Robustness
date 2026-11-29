@@ -2,6 +2,7 @@ import argparse
 import base64
 import concurrent.futures
 import hashlib
+import google_crc32c
 import json
 from pathlib import Path
 import shutil
@@ -13,9 +14,23 @@ ROOT = Path(__file__).resolve().parents[1]
 CHUNK = 64 * 1024 * 1024
 META = ROOT / 'configs/sources'
 
+
+def verify_file(path, item):
+    md5, crc = hashlib.md5(), google_crc32c.Checksum()
+    with path.open('rb') as src:
+        for block in iter(lambda: src.read(8 * 1024 * 1024), b''):
+            md5.update(block)
+            crc.update(block)
+    if item.get('crc32c') and base64.b64encode(crc.digest()).decode() != item['crc32c']:
+        raise RuntimeError('GCS CRC32C mismatch: ' + str(path))
+    if item.get('md5Hash') and base64.b64encode(md5.digest()).decode() != item['md5Hash']:
+        raise RuntimeError('GCS MD5 mismatch: ' + str(path))
+    if not item.get('crc32c') and not item.get('md5Hash'):
+        raise RuntimeError('No canonical GCS digest available: ' + str(path))
+
 def source_url(name, item):
     # Community mirrors are transport only: every completed file is checked
-    # against the original public GCS object's MD5 and size.
+    # against the original public GCS CRC32C/size and MD5 where provided.
     rel = item['name'].removeprefix(f'checkpoints/{name}/')
     ms_repo = {'pi05_libero': 'wmhchMS/pi05-libero-offcial',
                'pi05_base': 'hairuoliu/pi05_base'}[name]
@@ -52,11 +67,8 @@ for name in args.models:
         dest.parent.mkdir(parents=True, exist_ok=True)
         size = int(item['size'])
         if dest.exists() and dest.stat().st_size == size:
-            with dest.open('rb') as src:
-                digest = hashlib.file_digest(src, 'md5').digest()
-            if not item.get('md5Hash') or base64.b64encode(digest).decode() == item['md5Hash']:
-                continue
-            raise RuntimeError('Existing model MD5 mismatch: ' + str(dest))
+            verify_file(dest, item)
+            continue
         partial = dest.with_name(dest.name + '.partial')
         offset = partial.stat().st_size if partial.exists() else 0
         parts = []
@@ -65,22 +77,17 @@ for name in args.models:
             part = dest.with_name(dest.name + f'.range_{start:012d}_{end:012d}')
             parts.append(part)
             jobs.append((source_url(name, item), start, end, part))
-        files.append((dest, partial, parts, size, item.get('md5Hash')))
+        files.append((dest, partial, parts, size, item))
     print('START', name, len(jobs), 'ranges', flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
         list(pool.map(part_download, jobs))
-    for dest, partial, parts, size, md5 in files:
+    for dest, partial, parts, size, item in files:
         with partial.open('ab') as out:
             for part in parts:
                 with part.open('rb') as src:
                     shutil.copyfileobj(src, out, 8 * 1024 * 1024)
         assert partial.stat().st_size == size, str(dest)
-        h = hashlib.md5()
-        with partial.open('rb') as f:
-            for block in iter(lambda: f.read(8 * 1024 * 1024), b''):
-                h.update(block)
-        if md5 and base64.b64encode(h.digest()).decode() != md5:
-            raise RuntimeError('MD5 mismatch: ' + str(dest))
+        verify_file(partial, item)
         partial.rename(dest)
         for part in parts:
             part.unlink()

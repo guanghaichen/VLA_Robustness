@@ -129,5 +129,7 @@ WebSocket 推理服务（仅在需要分离模型与环境进程时启动）
     bash scripts/eval_libero_benchmark.sh --out results/my_libero_2000
   中断后同一命令追加--resume，按任务边界恢复并保留中断尝试。
   使用官方Task.language、seed7、等待10步、replan5、NFE10和原版suite步数上限。
-  默认保存失败回合与每任务第一回合视频；--video-mode all可保存全部视频。
+  今后默认不保存视频，仅保留JSON、统计和日志；明确需要时再传--video-mode all。
+  小样本/Plus camera入口保存视频需明确追加--save-video。
+  已启动的20261129_192048任务保持原先失败回合与每任务首回合的视频配置。
   episodes.jsonl保存全部回合，progress.json实时进度，summary.json仅在所有唯一回合完成后生成。

@@ -34,7 +34,8 @@ weights_verification.json：16文件大小和CRC32C，另校验有MD5的10个对
 environment.json：实际全部Python包版本和GPU驱动。
 episodes.jsonl：全部正式回合；progress.json：实时进度；summary.json：完整评测完成后汇总。
 各suite/task/attempt_*下保留任务元数据、单任务回合记录和视频。
-默认视频保存失败回合及每任务第一个回合，其他成功回合仍完整保存JSON。--video-mode all可另行保存全部视频。
+今后通过shell入口默认--video-mode none，只保存JSON/统计/日志。用户明确要求时可用--video-mode failure-and-first或all。
+当前已启动的20261129_192048评测保持原配置，仅保存失败回合及每任务首回合视频。
 当前任务登记位置：configs/local/current_libero_2000_run.json。
 
 参考目标（OpenPI公开pi05_libero结果）为Spatial98.8%、Object98.2%、Goal98.0%、Long92.4%，平均96.85%。

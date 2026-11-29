@@ -58,6 +58,7 @@ def main():
     parser.add_argument('--denoise-steps', type=int, default=10)
     parser.add_argument('--out', default=str(ROOT / 'results' / (variant + '_' + time.strftime('%Y%m%d_%H%M%S'))))
     parser.add_argument('--render-only', action='store_true')
+    parser.add_argument('--save-video', action='store_true', help='Explicit opt-in; videos are disabled by default.')
     args = parser.parse_args()
     if not 1 <= args.replan_steps <= 10:
         parser.error('--replan-steps must be between 1 and 10')
@@ -143,7 +144,8 @@ def main():
                 policy.reset()
                 for steps in range(1, limit + 1):
                     element = observation(obs, task_prompt)
-                    frames.append(np.concatenate([element['observation/image'], element['observation/wrist_image']], axis=1))
+                    if args.save_video:
+                        frames.append(np.concatenate([element['observation/image'], element['observation/wrist_image']], axis=1))
                     if not action_plan:
                         t = time.perf_counter()
                         actions = np.asarray(policy.infer(element)['actions'])

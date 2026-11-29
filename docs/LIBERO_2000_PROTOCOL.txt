@@ -1,0 +1,41 @@
+原版LIBERO 2000回合评测
+
+服务器：4090，环境：既有conda uu。统一仿真版本见configs/simulation_versions.json。
+权重：models/pi05_libero，官方gs://openpi-assets/checkpoints/pi05_libero。
+不进行任何训练或额外微调。
+基准：原版LIBERO，四个suite，各10任务，各50个发布初始状态；共2000个唯一回合。
+Long对应libero_10；不包括libero_90，也不包括LIBERO-Plus。
+参考源码：OpenPI@215abfb217dbac7d5f1273282331b9b1866c0479/examples/libero/main.py。
+
+控制及图像：
+seed7；每个suite从独立JAX key0开始，suite内连续推进，任务和初始状态均按发布顺序。
+每个任务env.seed(7)，同一env复用该任务50回合，初始状态索引0..49。
+等待10步；每5步重规划；每次预测10x7动作，Euler NFE10。
+Spatial/Object/Goal/Long最多220/280/300/520动作步，等待步另外计算。
+两路RGB先旋转180度，按OpenPI的PIL bilinear resize_with_pad从256处理到224。
+state=[EEF position3, axis-angle3, gripper2]；语言使用原版task.language，与参考入口一致。
+采用单模型、单进程、batch1评测；每suite独立噪声随机流相当于该suite启用全新策略服务。
+参考的双环境客户端原为Python3.8/NumPy1.22.4；本项目遵照用户统一uu要求保留Python3.11/NumPy1.26.4，差异在环境审计中明确记录。
+
+运行：
+  bash scripts/eval_libero_benchmark.sh --out results/my_libero_2000
+中断恢复：
+  bash scripts/eval_libero_benchmark.sh --out results/my_libero_2000 --resume
+
+每个完整任务作为恢复边界。任务完成后保存NumPy/Python/JAX噪声状态。
+中断中的任务从头重放，旧attempt与旧journal保留，但不计入最终正式结果。
+启动时检查协议签名、源码散列和环境版本；与上次不一致时拒绝混合续跑。
+同一个任务的完成记录有50个唯一trial，最终再验证全部2000个(suite,task,trial)唯一键。
+运行异常会中断任务并保留诊断，不将异常伪装成普通任务失败。
+
+输出：
+run_config.json：不可变协议及源码/上游版本。
+weights_verification.json：16文件大小和CRC32C，另校验有MD5的10个对象。
+environment.json：实际全部Python包版本和GPU驱动。
+episodes.jsonl：全部正式回合；progress.json：实时进度；summary.json：完整评测完成后汇总。
+各suite/task/attempt_*下保留任务元数据、单任务回合记录和视频。
+默认视频保存失败回合及每任务第一个回合，其他成功回合仍完整保存JSON。--video-mode all可另行保存全部视频。
+当前任务登记位置：configs/local/current_libero_2000_run.json。
+
+参考目标（OpenPI公开pi05_libero结果）为Spatial98.8%、Object98.2%、Goal98.0%、Long92.4%，平均96.85%。
+实际结果按本次2000回合原样报告，不根据结果换初始状态、挑选成功回合或事后调整步数。

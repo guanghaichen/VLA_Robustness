@@ -219,11 +219,19 @@ def main():
         atomic_json(out/'interruption.json', {'error': repr(exc), 'stage': 'startup'})
         raise
     print('OFFICIAL_POLICY_LOADED', flush=True)
+    stop_requested = False
     def interrupt(signum, frame):
-        raise KeyboardInterrupt(f'Received signal {signum}')
+        # Raising inside a JAX GC callback can be swallowed by the callback.
+        # Exit only from explicit Python checkpoints in the rollout loop.
+        nonlocal stop_requested
+        stop_requested = True
+    def check_stop():
+        if stop_requested:
+            raise KeyboardInterrupt('Stop requested; partial task retained for replay')
     signal.signal(signal.SIGTERM, interrupt)
     try:
         for suite_name in suites:
+            check_stop()
             np.random.seed(args.seed)
             random.seed(args.seed)
             policy._rng = jax.random.key(0)
@@ -232,6 +240,7 @@ def main():
             previous_state = None
             missing_seen = False
             for task_index in range(args.max_tasks):
+                check_stop()
                 key = (suite_name, task_index)
                 if key in completed:
                     assert not missing_seen, 'Non-prefix completed tasks cannot preserve reference RNG order'
@@ -258,6 +267,7 @@ def main():
                 try:
                     env.seed(args.seed)
                     for trial in range(args.trials_per_task):
+                        check_stop()
                         episode_start = time.monotonic()
                         env.reset()
                         obs = env.set_init_state(states[trial])
@@ -266,6 +276,7 @@ def main():
                         plan, latencies, frames = [], [], []
                         success, first_actions = False, None
                         for step in range(1, SUITES[suite_name] + 1):
+                            check_stop()
                             if args.video_mode != 'none':
                                 frames.append(np.ascontiguousarray(obs['agentview_image'][::-1, ::-1]))
                             if not plan:

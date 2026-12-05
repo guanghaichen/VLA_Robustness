@@ -22,18 +22,14 @@ JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 \
 
 ## 准备完整训练数据
 
-把官方 LeRobot 数据放在 `data/lerobot/physical-intelligence/libero`，对应的原始 40 份 HDF5 示范放在 `data/libero_original_raw` 下的 `libero_spatial`、`libero_object`、`libero_goal`、`libero_10` 四个目录，每个文件以 `_demo.hdf5` 结尾。对齐入口按照官方保留动作和任务名为每条示范找到唯一的原始仿真轨迹。随后用同一时刻的原版相机 RGB-D 生成分片，训练尺度用全部正式训练帧计算。正式分片支持内存映射和随机读单行，现有小样本 NPZ 分片也可读取。
+对齐入口按照官方保留动作和任务名，为每条示范找到唯一的原始仿真轨迹。准备流程优先复用本地官方 LeRobot 文件，通过字节范围下载其余动作和仿真状态，缓存放在 `data/opoa_v32/sources`。随后从原版场景的两路相机构建 RGB-D 分片，训练尺度由全部正式训练帧计算。正式分片支持内存映射和随机读单行，现有小样本 NPZ 分片也可读取。
 
 ```bash
-python -m v32.align_official_replays \
-  --official-root data/lerobot/physical-intelligence/libero \
-  --raw-root data/libero_original_raw --out data/opoa_v32/official_replays
-
-python -m v32.prepare_data build --project . \
-  --sources data/opoa_v32/official_replays/sources.json \
-  --official-root data/lerobot/physical-intelligence/libero \
-  --out data/opoa_v32/official_mix --egl-device "$MUJOCO_EGL_DEVICE_ID"
+bash scripts/v32/prepare_official.sh sources
+CUDA_VISIBLE_DEVICES=3 MUJOCO_EGL_DEVICE_ID=3 bash scripts/v32/prepare_official.sh render
 ```
+
+渲染入口需先安装锁定版本的 `code/LIBERO`，并在 `configs/libero_original` 配置原版数据路径。阶段可分开执行，`all` 依次执行两阶段。中断后重跑相同命令会复用下载结果，渲染从最后完成的示范继续。
 
 ## 正式训练
 
@@ -60,7 +56,7 @@ python scripts/v32/train_full.py --project "$UU_ROOT" \
 
 ## 4090 评测
 
-传入某个已完成的 checkpoint 步数目录，另选一个可写的结果目录。默认不保存视频。Camera 单项可用 `--category camera`。与已有完整 Plus 的官方结果对照时，使用 `--category all` 跑相同列表，并从生成的汇总里读取 Camera 指标。
+传入某个已完成的 checkpoint 步数目录，另选一个可写的结果目录。默认不保存视频。Camera 单项可用 `--category camera`，单回合验收可加 `--max-cases 1`。与已有完整 Plus 的官方结果对照时，使用 `--category all` 跑相同列表，并从生成的汇总里读取 Camera 指标。
 
 ```bash
 bash scripts/eval_libero_benchmark.sh --policy F --checkpoint "$F_CHECKPOINT" \

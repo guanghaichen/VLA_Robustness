@@ -7,6 +7,7 @@ use "all". The default is all retained frames.
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -304,34 +305,90 @@ def build(args):
     from libero.libero import get_libero_path
     from libero.libero.envs import OffScreenRenderEnv
     args.out.parent.mkdir(parents=True,exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=f".{args.out.name}.",dir=args.out.parent))
-    try:
-        writer = ShardWriter(stage, args.shard_rows, mapped=official is not None)
-        seen = set()
-        sources = [replay_one(entry,args,writer,seen,get_libero_path,OffScreenRenderEnv,official)
-                   for entry in entries]
-        writer.flush()
-        fields = get_fields()
-        report = dict(
-            schema_version=1,split="train",pilot=bool(args.pilot),
-            sample_count=len(writer.samples),fields=fields,scales=finalize_scales(writer.moments),
-            shards=writer.shards,samples=writer.samples,sources=sources,
-            pair_rule="center5",camera_order=list(CAMERAS),xyz_unit="meter",drf_unit="meter",
-            raw_replay_source_manifest_sha256=sha256(args.sources) if args.sources is not None else None,
-            renderer_support_sha256={name: sha256(Path(__file__).with_name(name + ".py"))
-                                     for name in ("prepare_data", "pointmap", "labels")},
-            optimizer_updates=0,
-        )
-        if official is not None:
-            report["official_coverage"] = official.coverage()
-        (stage/"manifest.json").write_text(json.dumps(report,indent=2)+"\n")
-        result = verify(stage)
-        (stage/"verification.json").write_text(json.dumps(result,indent=2)+"\n")
-        stage.rename(args.out)
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+    inputs = dict(
+        source_manifest_sha256=sha256(args.sources) if args.sources is not None else None,
+        renderer_sha256={name: sha256(Path(__file__).with_name(name + ".py"))
+                        for name in ("prepare_data", "pointmap", "labels")},
+        shard_rows=args.shard_rows,
+        official_dataset=official.coverage() if official is not None else None,
+    )
+    if official is None:
+        if args.resume:
+            raise ValueError("Only full official preparation supports --resume")
+        with tempfile.TemporaryDirectory(prefix=f".{args.out.name}.", dir=args.out.parent) as folder:
+            stage = Path(folder)
+            result = render_dataset(stage, args, entries, inputs, get_libero_path, OffScreenRenderEnv, official)
+            stage.rename(args.out)
+    else:
+        stage = args.out.with_name(f".{args.out.name}.building")
+        stage.mkdir(exist_ok=True)
+        with (stage/"build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            progress = stage/"episodes"
+            signature = stage/"build_inputs.json"
+            if signature.is_file():
+                if not args.resume:
+                    raise FileExistsError(f"Preparation exists at {stage}. Add --resume to continue.")
+                if json.loads(signature.read_text()) != inputs:
+                    raise ValueError(f"Preparation inputs changed since {stage} was created")
+            else:
+                write_json(signature, inputs)
+            progress.mkdir(exist_ok=True)
+            result = render_dataset(stage, args, entries, inputs, get_libero_path, OffScreenRenderEnv, official,
+                                    progress=progress)
+            stage.rename(args.out)
+            shutil.rmtree(args.out/"episodes")
     print("DATA_READY",str(args.out),json.dumps(result),flush=True)
+
+
+def write_json(path, contents):
+    temporary = path.with_suffix(".partial")
+    temporary.write_text(json.dumps(contents, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def render_dataset(stage, args, entries, inputs, get_libero_path, env_class, official, *, progress=None):
+    writer = ShardWriter(stage, args.shard_rows, mapped=official is not None)
+    sources, seen = [], set()
+    for index, entry in enumerate(entries):
+        journal = progress / f"{index:05d}.json" if progress is not None else None
+        if journal is not None and journal.is_file():
+            saved = json.loads(journal.read_text())
+            source = saved["source"]
+            if source["path"] != str(entry["archive"]) or source["episode"] in seen:
+                raise ValueError(f"Saved episode does not match {entry['archive']}")
+            for shard in saved["shards"]:
+                filename = shard["path"]
+                if Path(filename).name != filename or not (stage/filename).is_file():
+                    raise FileNotFoundError(f"Missing recorded shard {filename} in {stage}")
+            writer.shards.extend(saved["shards"])
+            writer.samples.extend(saved["samples"])
+            writer.moments.extend(saved["moments"])
+            seen.add(source["episode"])
+        else:
+            previous = (len(writer.shards), len(writer.samples), len(writer.moments))
+            source = replay_one(entry, args, writer, seen, get_libero_path, env_class, official)
+            if journal is not None:
+                writer.flush()
+                shard_start, sample_start, moments_start = previous
+                write_json(journal, dict(source=source, shards=writer.shards[shard_start:],
+                                         samples=writer.samples[sample_start:], moments=writer.moments[moments_start:]))
+        sources.append(source)
+    writer.flush()
+    report = dict(
+        schema_version=1, split="train", pilot=bool(args.pilot),
+        sample_count=len(writer.samples), fields=get_fields(), scales=finalize_scales(writer.moments),
+        shards=writer.shards, samples=writer.samples, sources=sources,
+        pair_rule="center5", camera_order=list(CAMERAS), xyz_unit="meter", drf_unit="meter",
+        raw_replay_source_manifest_sha256=inputs["source_manifest_sha256"],
+        renderer_support_sha256=inputs["renderer_sha256"], optimizer_updates=0,
+    )
+    if official is not None:
+        report["official_coverage"] = inputs["official_dataset"]
+    write_json(stage/"manifest.json", report)
+    result = verify(stage)
+    write_json(stage/"verification.json", result)
+    return result
 
 
 def verify(directory):
@@ -398,6 +455,7 @@ def main():
     create.add_argument("--frames-per-episode",type=positive_int,help="Evenly sample up to N frames unless source specifies frames")
     create.add_argument("--shard-rows",type=positive_int,default=64)
     create.add_argument("--egl-device",type=int,default=3)
+    create.add_argument("--resume", action="store_true", help="Continue an incomplete official build by episode")
     check = command.add_parser("verify",help="Re-open shards and recompute masks, counts and scales without EGL")
     check.add_argument("--data",type=Path,required=True)
     args = parser.parse_args()

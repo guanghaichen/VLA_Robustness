@@ -4,11 +4,13 @@ import argparse
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import tempfile
+from threading import Lock
 import time
 from urllib.parse import quote
 
@@ -22,6 +24,47 @@ from v32.shards import sha256
 RAW_DATASET = "yifengzhu-hf/LIBERO-datasets"
 RAW_REVISION = "f13aa24a3da8c43c7225569f28c562979fa0e35a"
 ACTION_COLUMNS = ("episode_index", "task_index", "frame_index", "actions")
+
+
+class RangePacer:
+    """Pause all download workers when the mirror limits requests."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.resume_at = self.pace_until = self.next_request = 0.0
+
+    def wait(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                available_at = max(self.resume_at, self.next_request)
+                if now >= available_at:
+                    self.next_request = now + (0.2 if now < self.pace_until else 0.0)
+                    return
+            time.sleep(available_at - now)
+
+    def pause(self, delay):
+        with self.lock:
+            now = time.monotonic()
+            if now >= self.resume_at:
+                print("SOURCE_RATE_LIMIT waiting", round(delay), "seconds", flush=True)
+            self.resume_at = max(self.resume_at, now + delay)
+            self.pace_until = self.resume_at + 120
+
+
+RANGE_PACER = RangePacer()
+
+
+def retry_delay(value, attempt):
+    if value:
+        try:
+            return max(1, int(value))
+        except ValueError:
+            try:
+                return max(1, parsedate_to_datetime(value).timestamp() - time.time())
+            except (TypeError, ValueError):
+                pass
+    return min(180, 15 * 2**attempt)
 
 
 @dataclass(frozen=True)
@@ -108,10 +151,15 @@ class RangeFile(io.RawIOBase):
         size = stop - start + 1
         if self.bytes_received + size > self.max_bytes:
             raise OSError("Source exceeded its partial-read budget")
-        for attempt in range(4):
+        for attempt in range(8):
             try:
+                RANGE_PACER.wait()
                 headers = {"Range": f"bytes={start}-{stop}", "Accept-Encoding": "identity"}
                 with self.session.get(self.url, headers=headers, stream=True, timeout=(10, 30)) as response:
+                    if response.status_code == 429:
+                        RANGE_PACER.pause(retry_delay(response.headers.get("Retry-After"), attempt))
+                        if attempt < 7:
+                            continue
                     content_range = response.headers.get("Content-Range")
                     if response.status_code != 206 or content_range != f"bytes {start}-{stop}/{self.size}":
                         raise OSError(f"Unexpected partial response {response.status_code} {content_range}")
@@ -120,9 +168,9 @@ class RangeFile(io.RawIOBase):
                         raise OSError(f"Partial response returned {len(block)} bytes; expected {size}")
                 break
             except (requests.RequestException, HTTPError, OSError) as error:
-                if attempt == 3:
+                if attempt == 7:
                     raise OSError(f"Cannot read {start}-{stop} from {self.url}") from error
-                time.sleep(attempt + 1)
+                time.sleep(min(30, 2**attempt))
         self.requests += 1
         self.bytes_received += len(block)
         self.cache[start] = block

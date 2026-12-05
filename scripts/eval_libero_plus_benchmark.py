@@ -139,6 +139,7 @@ def main():
     parser.add_argument('--checkpoint', type=Path, help='Required for F. Defaults to the official LIBERO checkpoint.')
     parser.add_argument('--category', choices=('all', 'camera'), default='all',
                         help='All 10,030 variants, or the 1,599 published Camera Viewpoints variants.')
+    parser.add_argument('--max-cases', type=int, help='Evaluate a prefix of the selected cases for a smoke run.')
     parser.add_argument('--seed', type=int, default=7)
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
@@ -155,6 +156,10 @@ def main():
     suites, cases = published_cases(json.loads(classification_bytes))
     if args.category == 'camera':
         cases = [case for case in cases if case['category'] == 'Camera Viewpoints']
+    if args.max_cases is not None:
+        if not 1 <= args.max_cases <= len(cases):
+            parser.error('--max-cases must fit within the selected cases')
+        cases = cases[:args.max_cases]
     planned = len(cases)
     pins = json.loads((ROOT / 'configs/simulation_versions.json').read_text())['packages']
     versions = {name: metadata.version(name) for name in [*pins, 'jax', 'jaxlib', 'torch', 'pillow',
@@ -187,6 +192,8 @@ def main():
     if args.category != 'all':
         protocol['category_filter'] = args.category
         protocol['policy_rng'] = 'JAX key 0 at suite start, then continuous across selected camera cases; restored on resume'
+    if args.max_cases is not None:
+        protocol['max_cases'] = args.max_cases
     if use_geometry:
         _, model_protocol, _ = f_policy.checkpoint_protocol(checkpoint)
         protocol.update(policy_config='opoa-v32-f-full-v1', v32_checkpoint=model_protocol,

@@ -1,7 +1,7 @@
-"""Original LIBERO evaluation with 50 initial states/task and task-boundary resume.
+"""Original LIBERO evaluation with 50 initial states per task and task-boundary resume.
 
 Control and preprocessing follow the pinned OpenPI examples/libero/main.py.
-The official model is loaded once; a fresh policy RNG stream is used per suite.
+The policy is loaded once and a fresh policy RNG stream is used per suite.
 """
 import argparse
 import base64
@@ -110,14 +110,20 @@ def verified_weights(checkpoint, out):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--checkpoint', type=Path, default=ROOT / 'models/pi05_libero')
+    parser.add_argument('--policy', choices=('official', 'F'), default='official')
+    parser.add_argument('--checkpoint', type=Path, help='Required for F. Defaults to the official LIBERO checkpoint.')
     parser.add_argument('--suites', default=','.join(SUITES))
     parser.add_argument('--trials-per-task', type=int, default=50)
     parser.add_argument('--max-tasks', type=int, default=10)
     parser.add_argument('--seed', type=int, default=7)
     parser.add_argument('--resume', action='store_true')
-    parser.add_argument('--video-mode', choices=['all', 'failure-and-first', 'none'], default='failure-and-first')
+    parser.add_argument('--video-mode', choices=['all', 'failure-and-first', 'none'], default='none')
     args = parser.parse_args()
+    use_geometry = args.policy == 'F'
+    if use_geometry and args.checkpoint is None:
+        parser.error('--policy F requires --checkpoint')
+    if use_geometry:
+        from v32 import inference as f_policy
     suites = args.suites.split(',')
     if len(set(suites)) != len(suites) or any(s not in SUITES for s in suites):
         parser.error('Select unique suites from ' + ','.join(SUITES))
@@ -131,7 +137,7 @@ def main():
     pins = json.loads((ROOT/'configs/simulation_versions.json').read_text())['packages']
     for name, version in pins.items():
         assert metadata.version(name) == version, (name, metadata.version(name), version)
-    out, checkpoint = args.out.resolve(), args.checkpoint.resolve()
+    out, checkpoint = args.out.resolve(), (args.checkpoint or ROOT / 'models/pi05_libero').resolve()
     out.mkdir(parents=True, exist_ok=True)
     lock = (out / '.lock').open('w')
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -149,6 +155,12 @@ def main():
         'video_mode': args.video_mode, 'packages': versions,
         'resume_unit': 'whole task; partial attempts are retained but excluded from final results'}
     source_digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if use_geometry:
+        _, model_protocol, _ = f_policy.checkpoint_protocol(checkpoint)
+        protocol.update(policy_config='opoa-v32-f-full-v1', v32_checkpoint=model_protocol,
+                        depth='same simulator observation as RGB',
+                        v32_code_sha256={name: hashlib.sha256((ROOT / 'scripts/v32' / name).read_bytes()).hexdigest()
+                                         for name in ('pointmap.py', 'inference.py', 'full_model.py', 'model.py')})
     signature = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode() + source_digest.encode()).hexdigest()
     config_file = out / 'run_config.json'
     if config_file.exists():
@@ -204,21 +216,25 @@ def main():
 
     try:
         progress('verifying_weights')
-        verified_weights(checkpoint, out)
-        print('OFFICIAL_WEIGHTS_VERIFIED', flush=True)
+        if not use_geometry:
+            verified_weights(checkpoint, out)
+            print('OFFICIAL_WEIGHTS_VERIFIED', flush=True)
         assert any(d.platform == 'gpu' for d in jax.devices()), 'GPU required'
         atomic_json(out/'environment.json', {'python': sys.version, 'packages':
             {d.metadata['Name']: d.version for d in metadata.distributions() if d.metadata['Name']},
             'gpu': subprocess.check_output(['nvidia-smi','--query-gpu=name,driver_version,memory.total',
                                            '--format=csv,noheader'],text=True).strip()})
-        print('LOADING_OFFICIAL_POLICY', jax.devices(), flush=True)
-        policy = policy_config.create_trained_policy(openpi_config.get_config('pi05_libero'), checkpoint,
-                                                    sample_kwargs={'num_steps': 10})
+        print('LOADING_POLICY', args.policy, jax.devices(), flush=True)
+        if use_geometry:
+            policy = f_policy.create_policy(ROOT, checkpoint, num_steps=10)
+        else:
+            policy = policy_config.create_trained_policy(openpi_config.get_config('pi05_libero'), checkpoint,
+                                                          sample_kwargs={'num_steps': 10})
     except BaseException as exc:
         progress('interrupted')
         atomic_json(out/'interruption.json', {'error': repr(exc), 'stage': 'startup'})
         raise
-    print('OFFICIAL_POLICY_LOADED', flush=True)
+    print('POLICY_LOADED', args.policy, flush=True)
     stop_requested = False
     def interrupt(signum, frame):
         # Raising inside a JAX GC callback can be swallowed by the callback.
@@ -262,7 +278,9 @@ def main():
                     'selected_initial_states_sha256': hashlib.sha256(np.asarray(states[:args.trials_per_task]).tobytes()).hexdigest(),
                     'random_states_before_environment': random_states(policy)})
                 bddl = Path(get_libero_path('bddl_files'))/task.problem_folder/task.bddl_file
-                env = OffScreenRenderEnv(bddl_file_name=str(bddl), camera_heights=256, camera_widths=256)
+                camera_options = {'camera_depths': True} if use_geometry else {}
+                env = OffScreenRenderEnv(bddl_file_name=str(bddl), camera_heights=256, camera_widths=256,
+                                         **camera_options)
                 task_rows = []
                 try:
                     env.seed(args.seed)
@@ -273,7 +291,7 @@ def main():
                         obs = env.set_init_state(states[trial])
                         for _ in range(10):
                             obs, _, _, _ = env.step([0.] * 6 + [-1.])
-                        plan, latencies, frames = [], [], []
+                        plan, latencies, frames, geometry_stats = [], [], [], []
                         success, first_actions = False, None
                         for step in range(1, SUITES[suite_name] + 1):
                             check_stop()
@@ -282,6 +300,8 @@ def main():
                             if not plan:
                                 element = model_observation(obs, task.language)
                                 tick = time.perf_counter()
+                                if use_geometry:
+                                    geometry_stats.append(f_policy.attach_geometry(element, env, obs))
                                 actions = np.asarray(policy.infer(element)['actions'])
                                 latencies.append(time.perf_counter()-tick)
                                 assert actions.shape == (10,7) and np.isfinite(actions).all(), actions
@@ -306,6 +326,8 @@ def main():
                             'action_shape': [10,7], 'first_actions': first_actions,
                             'wall_seconds': time.monotonic()-episode_start, 'error': None,
                             'video': video, 'attempt': str(attempt_dir.relative_to(out))}
+                        if use_geometry:
+                            row['geometry_per_policy_call'] = geometry_stats
                         task_rows.append(row)
                         rows.append(row)
                         append_json(attempt_dir/'episodes.jsonl', row)

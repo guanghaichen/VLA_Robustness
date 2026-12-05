@@ -1,4 +1,4 @@
-"""Run one official π0.5 rollout per published LIBERO-Plus variant."""
+"""Run one LIBERO-Plus rollout per published selected variant."""
 import argparse
 from collections import Counter
 import contextlib
@@ -75,7 +75,7 @@ def read_journal(path, cases):
     return rows
 
 
-def rollout(case, suite, policy, seed, check_stop):
+def rollout(case, suite, policy, seed, check_stop, attach_geometry=None):
     # Each variant is an independent published case. Seed any stochastic
     # reset and sensor augmentation before construction of its environment.
     random.seed(seed)
@@ -83,8 +83,9 @@ def rollout(case, suite, policy, seed, check_stop):
     index = case['task_index']
     initial = np.asarray(suite.get_task_init_states(index)[0])
     assert initial.ndim == 1 and np.isfinite(initial).all(), case
+    camera_options = {'camera_depths': True} if attach_geometry is not None else {}
     env = OffScreenRenderEnv(bddl_file_name=suite.get_task_bddl_file_path(index),
-                             camera_heights=256, camera_widths=256)
+                             camera_heights=256, camera_widths=256, **camera_options)
     try:
         env.seed(seed)
         env.reset()
@@ -95,12 +96,14 @@ def rollout(case, suite, policy, seed, check_stop):
         # Task.language in this fork can append camera/robot metadata.
         prompt = env.language_instruction
         assert isinstance(prompt, str) and prompt.strip(), case
-        plan, timings = [], []
+        plan, timings, geometry_stats = [], [], []
         for step in range(1, SUITES[case['suite']] + 1):
             check_stop()
             if not plan:
                 element = model_observation(obs, prompt)
                 tick = time.monotonic()
+                if attach_geometry is not None:
+                    geometry_stats.append(attach_geometry(element, env, obs))
                 actions = np.asarray(policy.infer(element)['actions'])
                 timings.append(time.monotonic() - tick)
                 assert actions.shape == (10, 7) and np.isfinite(actions).all(), case
@@ -108,11 +111,14 @@ def rollout(case, suite, policy, seed, check_stop):
             obs, _, done, _ = env.step(plan.pop(0))
             if done:
                 break
-        return dict(case, prompt=prompt, trial_index=0, initial_state_index=0, success=bool(done),
-                    steps=step, action_shape=[10, 7], policy_calls=len(timings),
-                    inference_seconds=timings, error=None,
-                    initial_state_sha256=hashlib.sha256(initial.tobytes()).hexdigest(),
-                    policy_rng_after=np.asarray(jax.random.key_data(policy._rng)).tolist())
+        result = dict(case, prompt=prompt, trial_index=0, initial_state_index=0, success=bool(done),
+                      steps=step, action_shape=[10, 7], policy_calls=len(timings),
+                      inference_seconds=timings, error=None,
+                      initial_state_sha256=hashlib.sha256(initial.tobytes()).hexdigest(),
+                      policy_rng_after=np.asarray(jax.random.key_data(policy._rng)).tolist())
+        if attach_geometry is not None:
+            result['geometry_per_policy_call'] = geometry_stats
+        return result
     finally:
         env.close()
 
@@ -129,15 +135,27 @@ def metrics(rows, cases, split):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--policy', choices=('official', 'F'), default='official')
+    parser.add_argument('--checkpoint', type=Path, help='Required for F. Defaults to the official LIBERO checkpoint.')
+    parser.add_argument('--category', choices=('all', 'camera'), default='all',
+                        help='All 10,030 variants, or the 1,599 published Camera Viewpoints variants.')
     parser.add_argument('--seed', type=int, default=7)
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
+    use_geometry = args.policy == 'F'
+    if use_geometry and args.checkpoint is None:
+        parser.error('--policy F requires --checkpoint')
+    if use_geometry:
+        from v32 import inference as f_policy
     assert os.environ.get('UU_BENCHMARK') == 'libero_plus', 'Use the Plus shell entry point'
     plus = ROOT / 'code/LIBERO-plus/libero/libero'
     assert Path(benchmark.__file__).resolve().parent == (plus / 'benchmark').resolve()
     classification_path = plus / 'benchmark/task_classification.json'
     classification_bytes = classification_path.read_bytes()
     suites, cases = published_cases(json.loads(classification_bytes))
+    if args.category == 'camera':
+        cases = [case for case in cases if case['category'] == 'Camera Viewpoints']
+    planned = len(cases)
     pins = json.loads((ROOT / 'configs/simulation_versions.json').read_text())['packages']
     versions = {name: metadata.version(name) for name in [*pins, 'jax', 'jaxlib', 'torch', 'pillow',
                                                           'scikit-image', 'wand', 'opencv-python']}
@@ -147,7 +165,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     lock = (ROOT / 'configs/local/libero_plus_eval.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    checkpoint = ROOT / 'models/pi05_libero'
+    checkpoint = (args.checkpoint or ROOT / 'models/pi05_libero').resolve()
     source_paths = [Path(__file__), ROOT / 'scripts/eval_libero_benchmark.py',
                     plus / 'benchmark/__init__.py', plus / 'envs/env_wrapper.py']
     protocol = {
@@ -166,6 +184,16 @@ def main():
             ['git', '-C', str(ROOT / 'code' / name), 'rev-parse', 'HEAD'], text=True).strip()
             for name in ('openpi', 'LIBERO-plus')},
     }
+    if args.category != 'all':
+        protocol['category_filter'] = args.category
+        protocol['policy_rng'] = 'JAX key 0 at suite start, then continuous across selected camera cases; restored on resume'
+    if use_geometry:
+        _, model_protocol, _ = f_policy.checkpoint_protocol(checkpoint)
+        protocol.update(policy_config='opoa-v32-f-full-v1', v32_checkpoint=model_protocol,
+                        depth='same simulator observation as RGB')
+        for name in ('pointmap.py', 'inference.py', 'full_model.py', 'model.py'):
+            rel = f'scripts/v32/{name}'
+            protocol['code_sha256'][rel] = hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
     config = out / 'run_config.json'
     if config.exists():
         assert args.resume, 'Use --resume for an existing output directory'
@@ -183,8 +211,8 @@ def main():
 
     def progress(status):
         elapsed = time.monotonic() - started
-        remaining = (TOTAL-len(rows))*elapsed/(len(rows)-previous) if len(rows) > previous else None
-        state = {'status': status, 'completed_episodes': len(rows), 'planned_episodes': TOTAL,
+        remaining = (planned-len(rows))*elapsed/(len(rows)-previous) if len(rows) > previous else None
+        state = {'status': status, 'completed_episodes': len(rows), 'planned_episodes': planned,
                  'successes': sum(row['success'] for row in rows),
                  'estimated_remaining_seconds': remaining, 'elapsed_session_seconds': elapsed,
                  'per_suite': metrics(rows, cases, lambda c: c['suite']),
@@ -205,16 +233,21 @@ def main():
 
     signal.signal(signal.SIGTERM, request_stop)
     try:
-        if previous < TOTAL:
+        if previous < planned:
             progress('verifying_weights')
-            verified_weights(checkpoint, out)
+            if not use_geometry:
+                verified_weights(checkpoint, out)
             assert any(d.platform == 'gpu' for d in jax.devices()), 'GPU required'
             atomic_json(out / 'environment.json', {'python': sys.version, 'packages': {
                 d.metadata['Name']: d.version for d in metadata.distributions() if d.metadata['Name']},
                 'gpu': subprocess.check_output(['nvidia-smi', '--query-gpu=name,driver_version,memory.total',
                                                 '--format=csv,noheader'], text=True).strip()})
-            policy = policy_config.create_trained_policy(openpi_config.get_config('pi05_libero'),
-                                                          checkpoint, sample_kwargs={'num_steps': DENOISE})
+            if use_geometry:
+                policy = f_policy.create_policy(ROOT, checkpoint, num_steps=DENOISE)
+            else:
+                policy = policy_config.create_trained_policy(openpi_config.get_config('pi05_libero'),
+                                                              checkpoint, sample_kwargs={'num_steps': DENOISE})
+            attach_geometry = f_policy.attach_geometry if use_geometry else None
             last_suite = rows[-1]['suite'] if rows else None
             if rows:
                 policy._rng = jax.random.wrap_key_data(np.array(rows[-1]['policy_rng_after'], dtype=np.uint32))
@@ -227,7 +260,7 @@ def main():
                         policy._rng = jax.random.key(0)
                         last_suite = suite
                     tick = time.monotonic()
-                    row = rollout(case, suites[suite], policy, args.seed, check_stop)
+                    row = rollout(case, suites[suite], policy, args.seed, check_stop, attach_geometry)
                     row['wall_seconds'] = time.monotonic() - tick
                     stream.write(json.dumps(row, ensure_ascii=False) + '\n')
                     stream.flush()
@@ -235,10 +268,11 @@ def main():
                     rows.append(row)
                     if len(rows) == previous + 1 or len(rows) % 25 == 0:
                         progress('running')
-        assert len(read_journal(journal, cases)) == TOTAL
+        assert len(read_journal(journal, cases)) == planned
         summary = progress('complete')
-        summary.update(complete=True, errors=0, total=TOTAL, full_libero_plus_10030=True,
-                       success_rate=summary['successes'] / TOTAL,
+        summary.update(complete=True, errors=0, total=planned, full_libero_plus_10030=planned == TOTAL,
+                       full_camera_benchmark=args.category == 'camera' and planned == 1599,
+                       success_rate=summary['successes'] / planned,
                        macro_category_success_rate=np.mean(
                            [row['success_rate'] for row in summary['per_category'].values()]).item(),
                        per_difficulty=metrics(rows, cases, lambda c: str(c['difficulty_level'])),

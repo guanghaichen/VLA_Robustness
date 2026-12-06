@@ -95,7 +95,6 @@ def load_base(checkpoint, params_shape, mesh):
 def gradient_functions(state_sharding, batch_sharding, replicated, accumulation_steps):
     scale = 1. / accumulation_steps
 
-    @jax.jit
     def empty_gradients(params):
         return jax.tree.map(jnp.zeros_like, params)
 
@@ -122,6 +121,10 @@ def gradient_functions(state_sharding, batch_sharding, replicated, accumulation_
             ema = jax.tree.map(lambda old, new: old + (1. - state.ema_decay) * (new - old), ema, params)
         return state.replace(step=state.step + 1, params=params, opt_state=opt_state, ema_params=ema)
 
+    # zeros_like can be constant-folded, so JAX cannot infer its output
+    # placement from the parameters. Allocate zeros directly on the shards.
+    empty_gradients = jax.jit(empty_gradients, in_shardings=(state_sharding.params,),
+                              out_shardings=state_sharding.params)
     count_batch = jax.jit(count_batch, static_argnums=(2,), in_shardings=(replicated, batch_sharding),
                           out_shardings=replicated)
     accumulate = jax.jit(accumulate, static_argnums=(5,), donate_argnums=(1,),

@@ -51,6 +51,9 @@ def parse_args():
     parser.add_argument("--swanlab-workspace", help="Defaults to the account's personal workspace.")
     parser.add_argument("--swanlab-mode", choices=("cloud", "offline"),
                         help="Defaults to cloud when creating a tracked run.")
+    parser.add_argument("--swanlab-run-id", help="Use a specific SwanLab cloud experiment ID.")
+    parser.add_argument("--swanlab-require-cloud", action="store_true",
+                        help="Require the cloud experiment before beginning optimizer updates.")
     args = parser.parse_args()
     for name in ("micro_batch_size", "accumulation_steps", "steps", "save_every"):
         if getattr(args, name) <= 0:
@@ -68,6 +71,8 @@ def parse_args():
         parser.error("Training requires --output")
     if args.mode != "train" and (args.output is not None or args.resume):
         parser.error("--output and --resume require --mode train")
+    if (args.swanlab_require_cloud or args.swanlab_run_id) and args.swanlab_mode == "offline":
+        parser.error("--swanlab-require-cloud and --swanlab-run-id need cloud mode")
     return args
 
 
@@ -304,7 +309,10 @@ def main():
         last_save = time.monotonic()
         learning_rate = schedule.create()
         with track_experiment(project, output, run, project=args.swanlab_project, workspace=args.swanlab_workspace,
-                              mode=args.swanlab_mode) as tracker, stop_after_update() as stop:
+                              mode=args.swanlab_mode, run_id=args.swanlab_run_id,
+                              require_cloud=args.swanlab_require_cloud) as tracker, stop_after_update() as stop:
+            if args.swanlab_require_cloud:
+                tracker.log({"train/samples": start * effective_batch}, step=start)
             for step in range(start, args.steps):
                 if stop() is not None:
                     break

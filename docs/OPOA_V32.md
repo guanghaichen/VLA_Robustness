@@ -55,7 +55,7 @@ python scripts/v32/train_full.py --project "$UU_ROOT" \
 
 默认在第一步、最后一步以及每 100 次更新或距上次保存满 60 分钟时保存。保存发生在完整更新结束后，可用 `--save-every`、`--save-every-minutes` 调整。新 checkpoint 提交成功后自动清理旧 checkpoint。默认 `--keep-period 0` 保留最新一份，保存期间需要同时容纳两份。可提高 `--keep-period` 以额外保留指定步数倍数的 checkpoint。
 
-配置 `--swanlab-project` 后，每次完成更新会向 SwanLab 记录 FM、DRF、总损失、梯度范数、匹配数、学习率和吞吐。实验 ID 保存在输出目录的 `swanlab.json`，在同一目录续训会接回同一个云端实验。本地 SwanLab 日志保存在输出目录的 `swanlab/`。
+配置 `--swanlab-project` 后，每次完成更新会向 SwanLab 记录 FM、DRF、总损失、梯度范数、匹配数、学习率和吞吐。实验 ID 保存在输出目录的 `swanlab.json`，在同一目录续训会接回同一个云端实验。本地 SwanLab 日志保存在输出目录的 `swanlab/`。可以用 `--swanlab-run-id` 接到已创建的云端实验，并用 `--swanlab-require-cloud` 要求连接成功后才进入参数更新。
 
 ## 产物
 

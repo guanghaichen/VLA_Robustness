@@ -7,7 +7,6 @@ import os
 import signal
 
 from openpi.shared import array_typing as at
-from openpi.training import checkpoints
 import orbax.checkpoint as ocp
 
 
@@ -25,6 +24,8 @@ def write_json(path, value):
 @contextmanager
 def open_checkpoint_run(output, run, *, resume, keep_period):
     """Keep a single writer for a run and leave the last committed save restorable."""
+    from openpi.training import checkpoints
+
     if resume and not (output / "run.json").is_file():
         raise FileNotFoundError(f"No training run to resume in {output}")
     output.mkdir(parents=True, exist_ok=resume)
@@ -60,6 +61,8 @@ def open_checkpoint_run(output, run, *, resume, keep_period):
 
 
 def save_checkpoint(manager, state, assets, step):
+    from openpi.training import checkpoints
+
     checkpoints.save_state(manager, state, assets, step)
     manager.wait_until_finished()
     if manager.latest_step() != step:
@@ -69,6 +72,8 @@ def save_checkpoint(manager, state, assets, step):
 
 def restore_checkpoint(manager, target, step):
     """Read OpenPI's checkpoint items onto the current process's FSDP shards."""
+    from openpi.training import checkpoints
+
     with at.disable_typechecking():
         train_state, params = checkpoints._split_params(target)
         items = {"train_state": train_state, "params": {"params": params}}

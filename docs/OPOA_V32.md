@@ -33,20 +33,29 @@ CUDA_VISIBLE_DEVICES=3 MUJOCO_EGL_DEVICE_ID=3 bash scripts/v32/prepare_official.
 
 ## 正式训练
 
-正式数据和训练资源就绪后，可以通过以下入口训练。
+3090 的 `uu` 环境可通过 `python -m pip install -r configs/requirements-swanlab.txt` 安装训练日志依赖。SwanLab 使用 `SWANLAB_API_KEY` 或本机文件 `configs/local/swanlab_api_key`，本机密钥文件的权限为 0600。
+
+正式数据和训练资源就绪后，在项目目录运行以下入口。设置 `CUDA_VISIBLE_DEVICES` 为已分配的四张卡。
 
 ```bash
 python scripts/v32/train_full.py --project "$UU_ROOT" \
   --manifest data/opoa_v32/official_mix/manifest.json \
   --mode train --output checkpoints/opoa_v32_f_full \
-  --fsdp-devices 4 --micro-batch-size 4 --accumulation-steps 64
+  --fsdp-devices 4 --micro-batch-size 4 --accumulation-steps 64 \
+  --swanlab-project OPOA-VLA
 ```
 
 示例使用四卡，每卡每次前向一个样本。两参数相乘得有效 batch 256。FSDP 默认使用当前可见设备。默认计划为 30,000 次更新，预热 10,000 次，学习率涨到 `5e-5` 后维持该值，EMA 为 `0.999`。`--ema-decay 0` 节省一份模型参数显存，采用它时应记录与官方配方的差异。
 
-每次更新前，训练入口先累计整个有效 batch 的有效 DRF 标量数，再按该分母累计各微批次梯度。空标签分组不参与平均，FM 和 DRF 对全量可训练权重的梯度都进入同一次 AdamW 更新。重启使用相同参数和 `--resume`，从最近一个完整 checkpoint 继续。
+每次更新前，训练入口先累计整个有效 batch 的有效 DRF 标量数，再按该分母累计各微批次梯度。空标签分组不参与平均，FM 和 DRF 对全量可训练权重的梯度都进入同一次 AdamW 更新。
 
 训练使用光度增强，使 RGB 像素块和 Pointmap 保持同一网格。
+
+重启时使用同一个输出目录和训练设置，加上 `--resume`。程序恢复最近一次完整保存的步数、模型、AdamW 和 EMA，按原来的随机种子和数据顺序从下一步继续。收到 SIGINT 或 SIGTERM 后，程序在微批次之间检查停止请求，保存最后一次完成的更新。
+
+默认在第一步、最后一步以及每 100 次更新或距上次保存满 60 分钟时保存。保存发生在完整更新结束后，可用 `--save-every`、`--save-every-minutes` 调整。新 checkpoint 提交成功后自动清理旧 checkpoint。默认 `--keep-period 0` 保留最新一份，保存期间需要同时容纳两份。可提高 `--keep-period` 以额外保留指定步数倍数的 checkpoint。
+
+配置 `--swanlab-project` 后，每次完成更新会向 SwanLab 记录 FM、DRF、总损失、梯度范数、匹配数、学习率和吞吐。实验 ID 保存在输出目录的 `swanlab.json`，在同一目录续训会接回同一个云端实验。本地 SwanLab 日志保存在输出目录的 `swanlab/`。
 
 ## 产物
 

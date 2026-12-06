@@ -16,10 +16,11 @@ import numpy as np
 import optax
 from openpi.models import model as openpi_model
 from openpi.shared import normalize
-from openpi.training import checkpoints, config, optimizer, sharding, utils
+from openpi.training import config, optimizer, sharding, utils
 
 from v32.data import Collator, TrainingSplit
 from v32.full_model import drf_counts, loss_terms, make_model
+from v32.train_runtime import open_checkpoint_run, restore_checkpoint, save_checkpoint, stop_after_update, track_experiment
 
 
 ASSET_ID = "physical-intelligence/libero"
@@ -40,16 +41,24 @@ def parse_args():
     parser.add_argument("--end-lr", type=float, default=None, help="Defaults to --lr.")
     parser.add_argument("--warmup", type=int, default=10_000)
     parser.add_argument("--ema-decay", type=float, default=.999, help="0 disables EMA to save memory.")
-    parser.add_argument("--save-every", type=int, default=2_500)
-    parser.add_argument("--keep-period", type=int, default=10_000, help="0 retains only the latest checkpoint.")
+    parser.add_argument("--save-every", type=int, default=100, help="Checkpoint every N optimizer updates.")
+    parser.add_argument("--save-every-minutes", type=float, default=60.,
+                        help="Also save after this many minutes at an update boundary; 0 disables the timer.")
+    parser.add_argument("--keep-period", type=int, default=0, help="0 retains only the latest checkpoint.")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--swanlab-project", help="Enable SwanLab in this project.")
+    parser.add_argument("--swanlab-workspace", help="Defaults to the account's personal workspace.")
+    parser.add_argument("--swanlab-mode", choices=("cloud", "offline"),
+                        help="Defaults to cloud when creating a tracked run.")
     args = parser.parse_args()
     for name in ("micro_batch_size", "accumulation_steps", "steps", "save_every"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if not 0 <= args.warmup < args.steps or args.keep_period < 0:
         parser.error("Require 0 <= --warmup < --steps and --keep-period >= 0")
+    if not math.isfinite(args.save_every_minutes) or args.save_every_minutes < 0:
+        parser.error("--save-every-minutes must be finite and nonnegative")
     args.end_lr = args.lr if args.end_lr is None else args.end_lr
     if any(not math.isfinite(rate) or rate <= 0 for rate in (args.lr, args.end_lr)):
         parser.error("Learning rates must be finite and positive")
@@ -90,6 +99,15 @@ def load_base(checkpoint, params_shape, mesh):
     placement = sharding.fsdp_sharding(expected, mesh)
     placed = {path: jax.device_put(value, placement[path]) for path, value in base.items()}
     return traverse_util.unflatten_dict(placed)
+
+
+def initialize_from_base(checkpoint, state_shape, state_sharding, initialize, init_key, mesh, replicated):
+    base = load_base(checkpoint, state_shape.params, mesh)
+    placements = jax.tree.map(lambda value: value.sharding, base)
+    with sharding.set_mesh(mesh):
+        restore = jax.jit(initialize, donate_argnums=(1,), in_shardings=(replicated, placements),
+                          out_shardings=state_sharding)
+        return restore(jax.device_put(init_key, replicated), base)
 
 
 def gradient_functions(state_sharding, batch_sharding, replicated, accumulation_steps):
@@ -156,17 +174,21 @@ def memory_gib(tree, placement):
     return sum(jax.tree.leaves(sizes)) / 2**30
 
 
-def run_update(state, host_batches, key, micro_count, functions, layout, *, probe_tau=None):
+def run_update(state, host_batches, key, micro_count, functions, layout, *, probe_tau=None, stop=None):
     count_batch, empty_gradients, accumulate, apply_gradient = functions
     batch_sharding, replicated = layout
     keys = [jax.device_put(jax.random.fold_in(key, i), replicated) for i in range(micro_count)]
     denominators = jax.device_put(np.zeros((2, 2), dtype=np.int32), replicated)
     for rng, batch in zip(keys, host_batches, strict=True):
+        if stop is not None and stop() is not None:
+            return state, None
         denominators += count_batch(rng, jax.device_put(batch, batch_sharding), probe_tau)
 
     grads = empty_gradients(state.params)
     metrics = {}
     for rng, batch in zip(keys, host_batches, strict=True):
+        if stop is not None and stop() is not None:
+            return state, None
         grads, info = accumulate(state, grads, rng, jax.device_put(batch, batch_sharding), denominators, probe_tau)
         for name, value in info.items():
             metrics[name] = metrics.get(name, 0.) + float(value)
@@ -174,6 +196,8 @@ def run_update(state, host_batches, key, micro_count, functions, layout, *, prob
     metrics["gradient_norm"] = float(gradient_norm(grads))
     if not all(math.isfinite(value) for value in metrics.values()):
         raise FloatingPointError(f"Non-finite metrics at optimizer update {int(state.step) + 1}: {metrics}")
+    if stop is not None and stop() is not None:
+        return state, None
     if probe_tau is None:
         state = apply_gradient(state, grads)
     elif metrics["gradient_norm"] <= 0:
@@ -204,8 +228,9 @@ def main():
     mesh = sharding.make_mesh(fsdp_devices)
     replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     batch_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
-    tx = optimizer.create_optimizer(optimizer.AdamW(clip_gradient_norm=1.), optimizer.CosineDecaySchedule(
-        warmup_steps=args.warmup, peak_lr=args.lr, decay_steps=args.steps, decay_lr=args.end_lr))
+    schedule = optimizer.CosineDecaySchedule(
+        warmup_steps=args.warmup, peak_lr=args.lr, decay_steps=args.steps, decay_lr=args.end_lr)
+    tx = optimizer.create_optimizer(optimizer.AdamW(clip_gradient_norm=1.), schedule)
     ema_decay = args.ema_decay or None
     initialize = make_initializer(spec, data.scales, tx, ema_decay)
     init_key, train_key = jax.random.split(jax.random.key(args.seed))
@@ -228,18 +253,11 @@ def main():
     collate = Collator(project, spec)
     checkpoint = project / "models/pi05_base/params"
     backward_check = args.mode == "backward-check"
-    if not args.resume:
-        base = load_base(checkpoint, state_shape.params, mesh)
-        layout = jax.tree.map(lambda value: value.sharding, base)
-        with sharding.set_mesh(mesh):
-            state = jax.jit(initialize, donate_argnums=(1,), in_shardings=(replicated, layout),
-                            out_shardings=state_sharding)(jax.device_put(init_key, replicated), base)
-        del base
-
     micro_count = 1 if backward_check else args.accumulation_steps
     functions = gradient_functions(state_sharding, batch_sharding, replicated, micro_count)
     batch_layout = (batch_sharding, replicated)
     if backward_check:
+        state = initialize_from_base(checkpoint, state_shape, state_sharding, initialize, init_key, mesh, replicated)
         indices = data.batch_indices(0, args.micro_batch_size, args.seed)
         batches = list(batch_reader(data, collate, indices, args.micro_batch_size))
         start_time = time.monotonic()
@@ -256,7 +274,6 @@ def main():
         return
 
     output = args.output.resolve()
-    run_path = output / "run.json"
     assets = checkpoint_assets(project)
     norm_json = normalize.serialize_json(assets.data_config().norm_stats).encode()
     run = dict(format=CHECKPOINT_FORMAT, group="F", manifest_sha256=data.digest, scales=data.scales,
@@ -265,38 +282,65 @@ def main():
                device_count=device_count, fsdp_devices=fsdp_devices, micro_batch_size=args.micro_batch_size,
                accumulation_steps=micro_count, effective_batch_size=effective_batch, seed=args.seed, steps=args.steps,
                peak_lr=args.lr, end_lr=args.end_lr, warmup_steps=args.warmup, ema_decay=ema_decay,
-               save_every=args.save_every, keep_period=args.keep_period)
-    if args.resume and json.loads(run_path.read_text()) != run:
-        raise ValueError("Resume config, checkpoint, or training manifest differs from run.json")
-    manager, resuming = checkpoints.initialize_checkpoint_dir(
-        output, keep_period=args.keep_period or None, overwrite=False, resume=args.resume)
-    with manager:
-        if args.resume:
-            if not resuming:
-                raise ValueError("No committed checkpoint found in the requested run")
+               save_every=args.save_every, save_every_minutes=args.save_every_minutes, keep_period=args.keep_period)
+    with open_checkpoint_run(output, run, resume=args.resume, keep_period=args.keep_period) as manager:
+        latest = manager.latest_step()
+        if latest is None:
+            state = initialize_from_base(checkpoint, state_shape, state_sharding, initialize, init_key, mesh, replicated)
+        else:
             target = jax.tree.map(lambda value, place: jax.ShapeDtypeStruct(value.shape, value.dtype, sharding=place),
                                   state_shape, state_sharding)
-            state = checkpoints.restore_state(manager, target, assets)
-        else:
-            with run_path.open("x") as stream:
-                json.dump(run, stream, indent=2, sort_keys=True)
-                stream.write("\n")
+            state = restore_checkpoint(manager, target, latest)
+            if int(state.step) != latest:
+                raise ValueError(f"Checkpoint folder step {latest} differs from its training state")
 
         start = int(state.step)
-        for step in range(start, args.steps):
-            t0 = time.monotonic()
-            indices = data.batch_indices(step, effective_batch, args.seed)
-            batches = list(batch_reader(data, collate, indices, args.micro_batch_size))
-            with sharding.set_mesh(mesh):
-                state, metrics = run_update(state, batches, jax.random.fold_in(train_key, step), micro_count,
-                                            functions, batch_layout)
-            if (step + 1) % args.save_every == 0 or step + 1 == args.steps:
-                checkpoints.save_state(manager, state, assets, step + 1)
-                manager.wait_until_finished()
-            record = dict(step=step + 1, samples=(step + 1) * effective_batch,
-                          elapsed_sec=round(time.monotonic() - t0, 3), **metrics)
-            print("V32_FULL_STEP", json.dumps(record), flush=True)
+        if args.resume:
+            print("V32_FULL_RESUME", json.dumps({"last_completed_step": start, "checkpoint_step": latest}), flush=True)
+        if start == args.steps:
+            return
+        interval_sec = 60 * args.save_every_minutes
+        last_saved = start
+        last_save = time.monotonic()
+        learning_rate = schedule.create()
+        with track_experiment(project, output, run, project=args.swanlab_project, workspace=args.swanlab_workspace,
+                              mode=args.swanlab_mode) as tracker, stop_after_update() as stop:
+            for step in range(start, args.steps):
+                if stop() is not None:
+                    break
+                t0 = time.monotonic()
+                indices = data.batch_indices(step, effective_batch, args.seed)
+                batches = list(batch_reader(data, collate, indices, args.micro_batch_size))
+                with sharding.set_mesh(mesh):
+                    state, metrics = run_update(state, batches, jax.random.fold_in(train_key, step), micro_count,
+                                                functions, batch_layout, stop=stop)
+                if metrics is None:
+                    break
+                jax.block_until_ready(state)
+                completed = step + 1
+                elapsed = time.monotonic() - t0
+                record = dict(step=completed, samples=completed * effective_batch, elapsed_sec=round(elapsed, 3),
+                              samples_per_second=effective_batch / max(elapsed, 1e-9),
+                              learning_rate=float(learning_rate(step)), **metrics)
+                timed_save = interval_sec > 0 and time.monotonic() - last_save >= interval_sec
+                if (completed in (1, args.steps) or completed % args.save_every == 0 or timed_save
+                        or stop() is not None):
+                    save_checkpoint(manager, state, assets, completed)
+                    last_saved = completed
+                    last_save = time.monotonic()
+                print("V32_FULL_STEP", json.dumps(record), flush=True)
+                if tracker is not None:
+                    tracker.log({f"train/{name}": value for name, value in record.items() if name != "step"},
+                                step=completed)
+
+            completed = int(state.step)
+            if completed > last_saved:
+                save_checkpoint(manager, state, assets, completed)
+            if stop() is not None and completed < args.steps:
+                print("V32_FULL_STOPPED", json.dumps({"step": completed, "signal": stop()}), flush=True)
+                raise SystemExit(128 + stop())
+            print("V32_FULL_DONE", completed, flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

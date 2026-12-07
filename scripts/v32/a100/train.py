@@ -52,6 +52,10 @@ def parse_args():
     parser.add_argument("--tf32", action="store_true",
                         help="Allow Tensor Cores for the FP32 matrix products.")
     parser.add_argument("--checkpoint-blocks", choices=("all", "joint", "vision", "none"), default="all")
+    parser.add_argument("--fast-kernels", action="store_true",
+                        help="Pack frozen projections and use fused SigLIP attention.")
+    parser.add_argument("--profile-step", type=int, default=0,
+                        help="Print the CUDA operator timings for this probe step.")
     parser.add_argument("--synthetic-base", action="store_true", help="Use the exact parameter shapes for a memory probe.")
     parser.add_argument("--steps", type=int, default=30_000)
     parser.add_argument("--warmup", type=int, default=10_000)
@@ -77,6 +81,8 @@ def parse_args():
         parser.error("Synthetic weights are restricted to probes")
     if args.probe_training_inputs and args.mode != "probe":
         parser.error("Training already uses augmented inputs")
+    if args.profile_step and (args.mode != "probe" or not 1 <= args.profile_step <= args.probe_updates):
+        parser.error("A profiler step must be inside a probe")
     return args
 
 
@@ -169,7 +175,8 @@ def save_training(output, step, rank, world, policy, opt, ema, *, event="A100_F_
         dist.barrier()
 
 
-def registered_policy(root, spec, scales, seed, device, synthetic, group, world, checkpoint_blocks):
+def registered_policy(root, spec, scales, args, device, world):
+    seed, synthetic, group = args.seed, args.synthetic_base, args.group
     init_key, train_key = jax.random.split(jax.random.key(seed))
     if synthetic:
         skeleton = nnx.eval_shape(lambda key: make_model(spec, key, scales["xyz_rms_m"], scales["drf_s0_m"],
@@ -179,7 +186,7 @@ def registered_policy(root, spec, scales, seed, device, synthetic, group, world,
     else:
         base = openpi_model.restore_params(root / "models/pi05_base/params", restore_type=np.ndarray)
     extra = jax.device_get(new_parameters(spec, jax.random.fold_in(init_key, 1), group=group))
-    model = Policy({**base, **extra}, scales)
+    model = Policy({**base, **extra}, scales, fast_kernels=args.fast_kernels)
     trainable = sum(p.numel() for p in trainable_parameters(model))
     frozen = sum(value.numel() for name, value in model.named_buffers() if name.split(".")[-1].startswith("frozen__"))
     expected = (845_027_892, 2_508_531_712) if group == "G" else (3_353_542_452, 0)
@@ -193,7 +200,7 @@ def registered_policy(root, spec, scales, seed, device, synthetic, group, world,
                      auto_wrap_policy=lambda module, recurse, nonwrapped_numel:
                      recurse or (nonwrapped_numel > 0 and isinstance(module, SHARD_UNITS)))
     checkpoint_types = {"all": (JointBlock, VisionBlock), "joint": (JointBlock,),
-                        "vision": (VisionBlock,), "none": ()}[checkpoint_blocks]
+                        "vision": (VisionBlock,), "none": ()}[args.checkpoint_blocks]
     if checkpoint_types:
         apply_activation_checkpointing(model, checkpoint_wrapper_fn=lambda block: checkpoint_wrapper(
             block, checkpoint_impl=CheckpointImpl.NO_REENTRANT, preserve_rng_state=False),
@@ -249,6 +256,8 @@ def run(args, rank, world, device):
                     warmup_steps=args.warmup, peak_lr=args.lr, ema_decay=args.ema, seed=args.seed)
     if args.tf32 or args.checkpoint_blocks != "all":
         metadata.update(tf32=args.tf32, checkpoint_blocks=args.checkpoint_blocks)
+    if args.fast_kernels:
+        metadata["fast_kernels"] = True
     if args.group == "G" and not args.synthetic_base:
         metadata["base_metadata_sha256"] = hashlib.sha256(
             (root / "models/pi05_base/params/_METADATA").read_bytes()).hexdigest()
@@ -257,8 +266,7 @@ def run(args, rank, world, device):
                                        "synthetic_base": args.synthetic_base, "tf32": args.tf32,
                                        "probe_training_inputs": args.probe_training_inputs,
                                        "checkpoint_blocks": args.checkpoint_blocks, "probe_micros": micros}), flush=True)
-    policy, train_key, num_params = registered_policy(root, spec, data.scales, args.seed, device,
-                                                     args.synthetic_base, args.group, world, args.checkpoint_blocks)
+    policy, train_key, num_params = registered_policy(root, spec, data.scales, args, device, world)
     trained = trainable_parameters(policy)
     # Keep the accumulation, Adam moments and rank-local EMA in FP32.
     opt = torch.optim.AdamW(trained, lr=args.lr, betas=(.9, .95), eps=1e-8,
@@ -319,21 +327,28 @@ def run(args, rank, world, device):
                     dist.all_reduce(counts)
                 metrics = torch.zeros(3, device=device)
                 opt.zero_grad(set_to_none=True)
-                for batch in batches:
-                    interrupted = stop() is not None
-                    if world > 1:
-                        flag = torch.tensor(int(interrupted), device=device)
-                        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-                        interrupted = bool(flag.item())
-                    if interrupted:
-                        break
-                    inputs = jax.tree.map(lambda x: x.to(device), batch)
-                    fm, drf, pairs, _ = policy(*inputs, counts)
-                    # FSDP averages rank gradients. DRF already uses full-update denominators.
-                    loss = fm / micros + .1 * world * drf
-                    loss.backward()
-                    metrics += torch.stack((fm.detach() / micros, drf.detach(), pairs.detach().float()))
-                else:
+                capture = step + 1 == args.profile_step
+                profile = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                             torch.profiler.ProfilerActivity.CUDA]) if capture else nullcontext()
+                interrupted = False
+                with profile:
+                    for batch in batches:
+                        interrupted = stop() is not None
+                        if world > 1:
+                            flag = torch.tensor(int(interrupted), device=device)
+                            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+                            interrupted = bool(flag.item())
+                        if interrupted:
+                            break
+                        inputs = jax.tree.map(lambda x: x.to(device), batch)
+                        fm, drf, pairs, _ = policy(*inputs, counts)
+                        # FSDP averages rank gradients. DRF uses full-update denominators.
+                        loss = fm / micros + .1 * world * drf
+                        loss.backward()
+                        metrics += torch.stack((fm.detach() / micros, drf.detach(), pairs.detach().float()))
+                if capture and rank == 0:
+                    print(profile.key_averages().table(sort_by="self_cuda_time_total", row_limit=20), flush=True)
+                if not interrupted:
                     grad_norm = float(policy.clip_grad_norm_(1.0) if world > 1 else
                                       torch.nn.utils.clip_grad_norm_(trained, 1.0, foreach=True))
                     gradients_at = time.monotonic()

@@ -97,6 +97,8 @@ class ImageStem(Weights):
 
 
 class VisionBlock(Weights):
+    use_sdpa = False
+
     def forward(self, x):
         original = x
         x = self.norm(x, "LayerNorm_0")
@@ -108,8 +110,13 @@ class VisionBlock(Weights):
             projected = F.linear(x, kernel.flatten(1).T, bias.flatten())
             qkv.append(projected.unflatten(-1, kernel.shape[1:]).transpose(1, 2))
         q, k, v = qkv
-        weights = ((q * q.shape[-1] ** -0.5) @ k.transpose(-1, -2)).softmax(dim=-1)
-        encoded = (weights @ v).transpose(1, 2).flatten(-2)
+        if self.use_sdpa:
+            with torch.backends.cuda.sdp_kernel(enable_math=False):
+                encoded = F.scaled_dot_product_attention(q, k, v)
+        else:
+            weights = ((q * q.shape[-1] ** -0.5) @ k.transpose(-1, -2)).softmax(dim=-1)
+            encoded = weights @ v
+        encoded = encoded.transpose(1, 2).flatten(-2)
         weight = self.w(f"{attention}/out/kernel", x.dtype).flatten(0, 1).T
         x = original + F.linear(encoded, weight, self.w(f"{attention}/out/bias", x.dtype))
         hidden = self.norm(x, "LayerNorm_1")
@@ -141,11 +148,15 @@ def logits_at(scores, indices):
     return scores.gather(-1, index).reshape(*scores.shape[:-1], *indices.shape[1:])
 
 
-def apply_rope(x, pos):
-    exponents = torch.arange(x.shape[-1] // 2, dtype=torch.float32, device=x.device) * (2. / x.shape[-1])
+def rotary_factors(pos, head_dim):
+    exponents = torch.arange(head_dim // 2, dtype=torch.float32, device=pos.device) * (2. / head_dim)
     phase = pos[:, :, None, None] / (10_000. ** exponents)
+    return phase.sin(), phase.cos()
+
+
+def apply_rope(x, rotary):
     x1, x2 = x.float().chunk(2, dim=-1)
-    sine, cosine = phase.sin(), phase.cos()
+    sine, cosine = rotary
     return torch.cat((x1 * cosine - x2 * sine, x2 * cosine + x1 * sine), dim=-1).to(x.dtype)
 
 
@@ -167,13 +178,13 @@ def writeback(logits, values, pairs, action_count):
     return torch.cat((logits[..., :-action_count, :], action.scatter_add(-1, index, delta)), dim=-2)
 
 
-def apply_scene_geometry(logits, queries, raw_keys, positions, prefix_len, action_len, scene, final):
+def apply_scene_geometry(logits, queries, raw_keys, rotary, prefix_len, action_len, scene, final):
     points = scene.xyz.shape[1]
     if final:
         raw = raw_keys[:, :points].float()
         delta = (scene.xyz @ scene.key_projection).reshape_as(raw)
         delta = torch.where(scene.valid[..., None, None], delta, 0.)
-        keys = apply_rope(raw + delta, positions[:, :points]).to(raw_keys.dtype)
+        keys = apply_rope(raw + delta, tuple(factor[:, :points] for factor in rotary)).to(raw_keys.dtype)
         action_logits = torch.einsum("btkgh,bskh->bkgts", queries[:, -action_len:].float(), keys.float())
         action_logits = torch.cat((action_logits, logits[..., -action_len:, points:]), dim=-1)
         return torch.cat((logits[..., :-action_len, :], action_logits), dim=-2), None
@@ -187,26 +198,43 @@ def apply_scene_geometry(logits, queries, raw_keys, positions, prefix_len, actio
 
 
 class JointBlock(Weights):
-    def forward(self, prefix, suffix, positions, mask, condition, pairs, readout_keys, scene=None):
+    packed_frozen = False
+
+    def pack_frozen_projections(self):
+        layout = {
+            "attn/q_einsum/w": lambda weight: weight.transpose(-1, -2).flatten(0, 1),
+            "attn/kv_einsum/w": lambda weight: weight.transpose(-1, -2).flatten(0, 2),
+            "mlp/gating_einsum": lambda weight: weight.transpose(-1, -2).flatten(0, 1),
+        }
+        for path, pack in layout.items():
+            name = f"frozen__{path.replace('/', '__')}"
+            setattr(self, name, pack(self.get_buffer(name)).contiguous())
+        self.packed_frozen = True
+
+    def forward(self, prefix, suffix, rotary, mask, condition, pairs, readout_keys, scene=None):
         normalized, gates = zip(self.rms(prefix, "pre_attention_norm"),
                                 self.rms(suffix, "pre_attention_norm_1", condition), strict=True)
         projected = []
         for x, expert in zip(normalized, ("", "_1"), strict=True):
             q_weight = self.w(f"attn/q_einsum{expert}/w", x.dtype)
             kv_weight = self.w(f"attn/kv_einsum{expert}/w", x.dtype)
-            query = F.linear(x, q_weight.transpose(-1, -2).flatten(0, 1)).unflatten(-1, (q_weight.shape[0], -1))
-            kv = F.linear(x, kv_weight.transpose(-1, -2).flatten(0, 2)).unflatten(-1, (2, *kv_weight.shape[1:2], -1))
+            if expert or not self.packed_frozen:
+                q_weight = q_weight.transpose(-1, -2).flatten(0, 1)
+                kv_weight = kv_weight.transpose(-1, -2).flatten(0, 2)
+            head_dim = 2 * rotary[0].shape[-1]
+            query = F.linear(x, q_weight).unflatten(-1, (-1, head_dim))
+            kv = F.linear(x, kv_weight).unflatten(-1, (2, -1, head_dim))
             k, v = kv.unbind(dim=-3)
             projected.append((query, k, v))
         q, k, v = (torch.cat(experts, dim=1) for experts in zip(*projected, strict=True))
-        q = apply_rope(q, positions) * (q.shape[-1] ** -0.5)
+        q = apply_rope(q, rotary) * (q.shape[-1] ** -0.5)
         raw_keys = k
-        k = apply_rope(k, positions)
+        k = apply_rope(k, rotary)
         q = q.unflatten(-2, (k.shape[-2], -1))
         logits = torch.einsum("btkgh,bskh->bkgts", q.float(), k.float())
         shift = None
         if scene is not None:
-            logits, shift = apply_scene_geometry(logits, q, raw_keys, positions, prefix.shape[1],
+            logits, shift = apply_scene_geometry(logits, q, raw_keys, rotary, prefix.shape[1],
                                                  suffix.shape[1], scene, readout_keys is not None)
         selected = None
         if readout_keys is not None:
@@ -222,8 +250,13 @@ class JointBlock(Weights):
             x = x + (a if gate is None else a * gate)
             norm, gate = self.rms(x, f"pre_ffw_norm{expert}", cond)
             ff = f"mlp{expert}"
-            gate_weight, up_weight = self.w(f"{ff}/gating_einsum", x.dtype).unbind()
-            activations = F.gelu(F.linear(norm, gate_weight.T), approximate="tanh") * F.linear(norm, up_weight.T)
+            gate_up = self.w(f"{ff}/gating_einsum", x.dtype)
+            if self.packed_frozen and not expert:
+                gate_value, up_value = F.linear(norm, gate_up).chunk(2, dim=-1)
+            else:
+                gate_weight, up_weight = gate_up.unbind()
+                gate_value, up_value = F.linear(norm, gate_weight.T), F.linear(norm, up_weight.T)
+            activations = F.gelu(gate_value, approximate="tanh") * up_value
             y = F.linear(activations, self.w(f"{ff}/linear", x.dtype).T)
             outputs.append(x + (y if gate is None else y * gate))
         if shift is not None:
@@ -272,7 +305,7 @@ def split_layers(tree):
 
 
 class Policy(Weights):
-    def __init__(self, params, scales, *, dtype=torch.bfloat16):
+    def __init__(self, params, scales, *, dtype=torch.bfloat16, fast_kernels=False):
         llm = params["PaliGemma"]["llm"]
         img = params["PaliGemma"]["img"]
         root = {key: value for key, value in params.items() if key != "PaliGemma"}
@@ -286,6 +319,7 @@ class Policy(Weights):
         self.vision = nn.ModuleList(VisionBlock(tree) for tree in split_layers(img["Transformer"]["encoderblock"]))
         self.embedding = TextEmbedding(llm["embedder"])
         self.joint = nn.ModuleList(JointBlock(tree) for tree in split_layers(llm["layers"]))
+        self.head_dim = self.joint[0].w("attn/q_einsum/w").shape[-1]
         self.compute_dtype = dtype
         self.xyz_scale = float(scales["xyz_rms_m"])
         self.drf_scale = float(scales["drf_s0_m"])
@@ -298,6 +332,11 @@ class Policy(Weights):
                     lambda path: parameter_group(("PaliGemma", "llm", "layers", *path)) == "gemma",
                     matrix_dtype=dtype,
                 )
+                if fast_kernels:
+                    block.pack_frozen_projections()
+        if fast_kernels:
+            for block in self.vision:
+                block.use_sdpa = True
 
     def forward(self, images, image_masks, tokens, token_mask, actions, noise, tau, geometry, counts):
         live, pairs, keys, valid, active = geometry_masks(image_masks, geometry, tau)
@@ -333,9 +372,10 @@ class Policy(Weights):
         allowed = all_valid[:, :, None] & all_valid[:, None, :]
         attention = allowed & (order[None, None, :] <= order[None, :, None])
         positions = all_valid.long().cumsum(dim=-1) - 1
+        rotary = rotary_factors(positions, self.head_dim)
         for i, block in enumerate(self.joint):
             readout = keys if i == len(self.joint) - 1 else None
-            prefix, suffix, selected = block(prefix, suffix, positions, attention, time, pairs, readout, scene)
+            prefix, suffix, selected = block(prefix, suffix, rotary, attention, time, pairs, readout, scene)
         prefix = self.rms(prefix, "final_norms/final_norm")[0]
         suffix = self.rms(suffix, "final_norms/final_norm_1", time)[0]
         drf = self.drf(selected, prefix, suffix, keys, valid, active, geometry["drf_target_m"], counts)

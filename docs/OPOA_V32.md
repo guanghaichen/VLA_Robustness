@@ -67,7 +67,7 @@ python scripts/v32/train_full.py --project "$UU_ROOT" \
 
 同一训练入口加 `--fine-tune lora`，训练仍从 `pi05_base` 开始。视觉语言 Gemma 使用 rank 16，动作专家使用 rank 32，两者均在注意力和前馈层启用 LoRA。动作输入输出、时间投影和 F 的新增模块也参与训练。每卡复制冻结的 BF16 主干时使用 `--fsdp-devices 1`，两卡分摊微批样本。可用 `--mode backward-check --probe-repeats 3` 实测显存和预热后吞吐，微批大小和累积步数相乘得到有效 batch。
 
-LoRA 断点只存可训练参数、AdamW、EMA 和归一化统计。续训及推理时还需要同一份 `models/pi05_base/params`，加载时会核对基座摘要。配合 `--steps 30000 --save-every 30000 --save-every-minutes 360 --keep-period 0`，训练每满六小时在一次完整更新结束后滚动保存，正常结束或收到停止信号时也会保存。
+LoRA 断点只存可训练参数、AdamW、EMA 和归一化统计。续训及推理时还需要同一份 `models/pi05_base/params`，加载时会核对基座摘要。配合 `--steps 30000 --save-every 30000 --save-every-minutes 720 --keep-period 0`，训练每满十二小时在一次完整更新结束后滚动保存，正常结束或收到停止信号时也会保存。
 
 ## 4090 评测
 

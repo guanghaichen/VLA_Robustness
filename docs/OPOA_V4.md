@@ -36,4 +36,4 @@ bash scripts/eval_libero_plus_benchmark.sh --policy G --checkpoint "$G_CHECKPOIN
 
 ## A100 CUDA 11 入口
 
-A100 使用同一数据、基座及训练目标的 PyTorch 实现。使用 `scripts/v32/a100/submit_donau.sh g-probe` 验收 A100 双卡，正式训练入口为 `g-train`。A100 的原生分片断点供同一训练配置续训。
+A100 使用同一数据、基座及训练目标的 PyTorch 实现。CUDA 11 环境的 FSDP 只分片可训练参数。冻结的 Gemma 以常量缓冲区放在每张卡上，其矩阵投影使用 BF16，嵌入和归一化保留原精度。使用 `scripts/v32/a100/submit_donau.sh g-probe` 验收双卡，正式训练入口为 `g-train`。A100 的原生分片断点供同一训练配置续训。

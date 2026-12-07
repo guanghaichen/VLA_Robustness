@@ -169,14 +169,15 @@ def registered_policy(root, spec, scales, seed, device, synthetic, group):
         base = openpi_model.restore_params(root / "models/pi05_base/params", restore_type=np.ndarray)
     extra = jax.device_get(new_parameters(spec, jax.random.fold_in(init_key, 1), group=group))
     model = Policy({**base, **extra}, scales)
-    count = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in trainable_parameters(model))
-    if (group == "F" and (count != 3_353_542_452 or trainable != count)) or (group == "G" and trainable == count):
-        raise ValueError(f"Unexpected π0.5 {group} parameter layout: {trainable}/{count}")
+    frozen = sum(value.numel() for name, value in model.named_buffers() if name.split(".")[-1].startswith("frozen__"))
+    expected = (845_027_892, 2_508_531_712) if group == "G" else (3_353_542_452, 0)
+    if (trainable, frozen) != expected or any(not param.requires_grad for param in model.parameters()):
+        raise ValueError(f"Unexpected π0.5 {group} parameter layout: trainable={trainable}, frozen={frozen}")
     del base, extra
     model = FSDP(model, device_id=device, limit_all_gathers=True,
-                 use_orig_params=group == "G",
-                 auto_wrap_policy=lambda module, recurse, nonwrapped_numel: recurse or isinstance(module, SHARD_UNITS))
+                 auto_wrap_policy=lambda module, recurse, nonwrapped_numel:
+                 recurse or (nonwrapped_numel > 0 and isinstance(module, SHARD_UNITS)))
     apply_activation_checkpointing(model, checkpoint_wrapper_fn=lambda block: checkpoint_wrapper(
         block, checkpoint_impl=CheckpointImpl.NO_REENTRANT), check_fn=lambda block: isinstance(
             block, (JointBlock, VisionBlock)))
@@ -218,7 +219,7 @@ def run(args, rank, world, device):
     per_rank = args.micro_batch_size // world
     norm_path = root / "models/pi05_libero/assets/physical-intelligence/libero"
     norm_json = normalize.serialize_json(normalize.load(norm_path)).encode()
-    checkpoint_format = "opoa-v4-g-torch-fsdp-v1" if args.group == "G" else "opoa-v32-f-torch-fsdp-v1"
+    checkpoint_format = "opoa-v4-g-torch-fsdp-v2" if args.group == "G" else "opoa-v32-f-torch-fsdp-v1"
     event = f"A100_{args.group}"
     metadata = dict(format=checkpoint_format, group=args.group, manifest_sha256=data.digest, scales=data.scales,
                     norm_stats_sha256=hashlib.sha256(norm_json).hexdigest(), world_size=world,

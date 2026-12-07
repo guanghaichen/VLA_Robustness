@@ -46,8 +46,21 @@ class Weights(nn.Module):
         })
 
     def w(self, key, dtype=None):
-        value = self.values[key.replace("/", "__")]
+        name = key.replace("/", "__")
+        value = self.values[name] if name in self.values else self.get_buffer(f"frozen__{name}")
         return value if dtype is None else value.to(dtype)
+
+    def freeze_weights(self, select, *, matrix_dtype=None):
+        """Keep immutable weights outside the old FSDP parameter flattening path."""
+        for name in list(self.values):
+            path = tuple(name.split("__"))
+            if not select(path):
+                continue
+            value = self.values.pop(name).detach()
+            if matrix_dtype is not None and path[-1] in ("w", "gating_einsum", "linear"):
+                # These projections already cast their weights to the compute dtype on every call.
+                value = value.to(matrix_dtype)
+            self.register_buffer(f"frozen__{name}", value, persistent=False)
 
     def linear(self, x, key, bias=True):
         weight = self.w(f"{key}/kernel", x.dtype).T
@@ -278,12 +291,13 @@ class Policy(Weights):
         self.drf_scale = float(scales["drf_s0_m"])
         self.scene_queries = "v4_sq" in root
         if self.scene_queries:
-            self.embedding.requires_grad_(False)
-            self.values["final_norms__final_norm__scale"].requires_grad_(False)
+            self.embedding.freeze_weights(lambda _: True)
+            self.freeze_weights(lambda path: path[:2] == ("final_norms", "final_norm"))
             for block in self.joint:
-                for name, parameter in block.values.items():
-                    path = ("PaliGemma", "llm", "layers", *name.split("__"))
-                    parameter.requires_grad_(parameter_group(path) != "gemma")
+                block.freeze_weights(
+                    lambda path: parameter_group(("PaliGemma", "llm", "layers", *path)) == "gemma",
+                    matrix_dtype=dtype,
+                )
 
     def forward(self, images, image_masks, tokens, token_mask, actions, noise, tau, geometry, counts):
         live, pairs, keys, valid, active = geometry_masks(image_masks, geometry, tau)

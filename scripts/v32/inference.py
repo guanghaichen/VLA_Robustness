@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 import flax.nnx as nnx
+from flax import traverse_util
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -16,6 +17,7 @@ from openpi.policies import libero_policy
 from openpi.shared import nnx_utils, normalize
 from openpi.training import config
 
+from .adapters import LORA_CHECKPOINT_FORMAT, lora_spec, trainable_f_parameter
 from .full_model import create_full_model
 from .pointmap import PATCHES, prepare_geometry, read_rgbd
 
@@ -47,7 +49,7 @@ def checkpoint_protocol(checkpoint):
     manifest = checkpoint.parent / "run.json"
     data = manifest.read_bytes()
     run = json.loads(data)
-    if run.get("format") != "opoa-v32-f-full-v1" or run.get("group") != "F":
+    if run.get("format") not in ("opoa-v32-f-full-v1", LORA_CHECKPOINT_FORMAT) or run.get("group") != "F":
         raise ValueError(f"{checkpoint}: expected a finalized V3.2 F checkpoint")
     params = checkpoint / "params"
     if not (params / "_METADATA").is_file():
@@ -64,6 +66,22 @@ def checkpoint_protocol(checkpoint):
         "inference_parameter_dtype": "bfloat16",
     }
     return run, protocol, stats_path.parent
+
+
+def restore_lora_policy_params(project, run, tuned):
+    base_dir = project / "models/pi05_base/params"
+    digest = hashlib.sha256((base_dir / "_METADATA").read_bytes()).hexdigest()
+    if digest != run.get("base_metadata_sha256"):
+        raise ValueError(f"{base_dir}: π0.5 base differs from the LoRA training run")
+    tree = openpi_model.restore_params(base_dir, restore_type=np.ndarray, dtype=jnp.bfloat16)
+    base = traverse_util.flatten_dict(tree)
+    changes = traverse_util.flatten_dict(tuned)
+    expected = {path for path, value in base.items() if trainable_f_parameter(path, value)}
+    if expected != base.keys() & changes.keys() or any(
+        not trainable_f_parameter(path, value) for path, value in changes.items()
+    ):
+        raise ValueError("The LoRA checkpoint has missing or unexpected trainable parameters")
+    return traverse_util.unflatten_dict({**base, **changes})
 
 
 def _batch_geometry(payload):
@@ -126,6 +144,14 @@ def create_policy(project, checkpoint, *, num_steps=10):
     spec = config.get_config("pi05_libero").model
     # Match the pinned OpenPI deployment dtype and avoid a device FP32 master copy.
     params = openpi_model.restore_params(checkpoint / "params", restore_type=np.ndarray, dtype=jnp.bfloat16)
+    if run["format"] == LORA_CHECKPOINT_FORMAT:
+        spec = lora_spec(spec)
+        if (run["paligemma_variant"], run["action_expert_variant"]) != (
+            spec.paligemma_variant, spec.action_expert_variant,
+        ):
+            raise ValueError("The LoRA variants differ from the supported training configuration")
+        params = restore_lora_policy_params(Path(project), run, params)
+        protocol["base_metadata_sha256"] = run["base_metadata_sha256"]
     graph, state = create_full_model(project, spec, "F", 0, run["scales"],
                                      checkpoint_params=params, include_drf=False)
     model = nnx.merge(graph, state)

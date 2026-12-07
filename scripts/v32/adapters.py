@@ -1,11 +1,13 @@
 """Explicit LoRA whitelist and fresh-checkpoint adapter initialization."""
 
+from dataclasses import replace
 import re
 
 from flax import nnx, traverse_util
 import jax
 import jax.numpy as jnp
 
+LORA_CHECKPOINT_FORMAT = "opoa-v32-f-lora-v1"
 ATTENTION_LORA = re.compile(r"PaliGemma/llm/layers/attn/(?:q_einsum|kv_einsum|attn_vec_einsum)(_1)?/lora_[ab]")
 FEEDFORWARD_LORA = re.compile(r"PaliGemma/llm/layers/mlp(_1)?/(?:gating_einsum|linear)_lora_[ab]")
 
@@ -18,6 +20,20 @@ def allow_adapter(path, _):
 def adapter_factor(path, factor):
     name = path[-1]
     return name == f"lora_{factor}" or name.endswith(f"_lora_{factor}")
+
+
+def lora_spec(spec):
+    return replace(spec, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora")
+
+
+def new_f_parameter(path, value):
+    return str(path[0]).startswith("v32_") or allow_adapter(path, value)
+
+
+def trainable_f_parameter(path, value):
+    return new_f_parameter(path, value) or path[0] in (
+        "action_in_proj", "action_out_proj", "time_mlp_in", "time_mlp_out",
+    )
 
 
 def adapter_parameters(spec, rng):

@@ -1,4 +1,4 @@
-"""Full-parameter π0.5 runtime for the matched baseline and V3.2 F."""
+"""π0.5 runtime for the matched baseline and V3.2 F."""
 
 from functools import cache
 import math
@@ -50,6 +50,7 @@ class FullPi05(Pi0):
         self.xyz_rms_m = xyz_rms_m
         self.drf_s0_m = drf_s0_m
         self.variants = spec.paligemma_variant, spec.action_expert_variant, spec.dtype
+        self.libero_lora = group == "F" and spec.paligemma_variant == "gemma_2b_lora"
         if group == "F":
             extra = new_parameters(spec, jax.random.fold_in(rng, 1), include_drf=include_drf)
             self.v32_geometry_projection = nnx.Param(extra["v32_geometry_projection"])
@@ -63,6 +64,13 @@ class FullPi05(Pi0):
         )
 
     def _prefix(self, observation, geometry):
+        if self.libero_lora and geometry is not None:
+            # LIBERO provides two cameras. The masked placeholder has no live keys.
+            keys = ("base_0_rgb", "left_wrist_0_rgb")
+            observation = observation.replace(
+                images={key: observation.images[key] for key in keys},
+                image_masks={key: observation.image_masks[key] for key in keys},
+            )
         prefix, mask, ar = self.embed_prefix(observation)
         if self.group == "pi05" or geometry is None:
             return prefix, mask, ar, None, None
@@ -114,8 +122,6 @@ def make_model(spec, rng, xyz_rms_m, drf_s0_m, *, group="F", include_drf=True):
     """Construct an unsharded model or an abstract skeleton inside JAX tracing."""
     if group not in ("pi05", "F") or not spec.pi05 or spec.discrete_state_input:
         raise ValueError("Expected the matched pi05_libero baseline or group F")
-    if any("lora" in name for name in (spec.paligemma_variant, spec.action_expert_variant)):
-        raise ValueError("Full tuning needs base Gemma variants")
     if not all(math.isfinite(scale) and scale >= 1e-6 for scale in (xyz_rms_m, drf_s0_m)):
         raise ValueError("Use fixed positive train-split scales in meters")
     return FullPi05(spec, rng, float(xyz_rms_m), float(drf_s0_m), group=group, include_drf=include_drf)

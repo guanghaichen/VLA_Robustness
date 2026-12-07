@@ -63,6 +63,12 @@ python scripts/v32/train_full.py --project "$UU_ROOT" \
 - 每个完整 checkpoint 的 `params/` 用 OpenPI 的格式保存可推理权重，`train_state/` 保存继续训练所需的状态，`assets/` 保存归一化统计。
 - 迁移推理时，携带对应的 `run.json`、检查点的 `params/` 和 `assets/`。代码通过项目私有 GitHub 仓库同步，权重和数据放在各服务器的项目目录下。
 
+## 双卡 LoRA
+
+同一训练入口加 `--fine-tune lora`，训练仍从 `pi05_base` 开始。视觉语言 Gemma 使用 rank 16，动作专家使用 rank 32，两者均在注意力和前馈层启用 LoRA。动作输入输出、时间投影和 F 的新增模块也参与训练。每卡复制冻结的 BF16 主干时使用 `--fsdp-devices 1`，两卡分摊微批样本。可用 `--mode backward-check --probe-repeats 3` 实测显存和预热后吞吐，微批大小和累积步数相乘得到有效 batch。
+
+LoRA 断点只存可训练参数、AdamW、EMA 和归一化统计。续训及推理时还需要同一份 `models/pi05_base/params`，加载时会核对基座摘要。配合 `--steps 30000 --save-every 30000 --save-every-minutes 360 --keep-period 0`，训练每满六小时在一次完整更新结束后滚动保存，正常结束或收到停止信号时也会保存。
+
 ## 4090 评测
 
 传入某个已完成的 checkpoint 步数目录，另选一个可写的结果目录。默认不保存视频。Camera 单项可用 `--category camera`，单回合验收可加 `--max-cases 1`。与已有完整 Plus 的官方结果对照时，使用 `--category all` 跑相同列表，并从生成的汇总里读取 Camera 指标。

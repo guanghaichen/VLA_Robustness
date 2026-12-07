@@ -1,7 +1,6 @@
 """Train a matched π0.5 baseline or complete F with cached original LIBERO data."""
 
 import argparse
-from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -18,7 +17,7 @@ from openpi.models import gemma, model as openpi_model
 from openpi.models.pi0 import make_attn_mask
 from openpi.training import config, optimizer
 
-from adapters import adapter_parameters
+from adapters import adapter_parameters, lora_spec
 from data import Collator, TrainingSplit
 from model import (drf_loss_from_selected, pair_mask, prefix_geometry, preprocess_rgbd_observation, v32_gemma)
 
@@ -27,7 +26,7 @@ def setup(project, spec, group, seed, scales):
     checkpoint = project/"models/pi05_base/params"
     base = spec.load(openpi_model.restore_params(checkpoint,dtype=jnp.bfloat16))
     base.eval()
-    variant = replace(spec,paligemma_variant="gemma_2b_lora",action_expert_variant="gemma_300m_lora")
+    variant = lora_spec(spec)
     variants = (variant.paligemma_variant,variant.action_expert_variant)
     bridge = base.PaliGemma.llm
     core_weights = bridge_variables.nnx_attrs_to_linen_vars({k:getattr(bridge,k) for k in bridge.linen_attributes})["params"]

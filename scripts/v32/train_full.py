@@ -1,6 +1,7 @@
-"""Train OPOA-VLA V3.2 F with full π0.5 fine-tuning on mixed LIBERO."""
+"""Train OPOA-VLA V3.2 F on mixed LIBERO with full fine-tuning or LoRA."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -18,6 +19,8 @@ from openpi.models import model as openpi_model
 from openpi.shared import normalize
 from openpi.training import config, optimizer, sharding, utils
 
+from v32.adapters import (LORA_CHECKPOINT_FORMAT, adapter_factor, allow_adapter, lora_spec,
+                          new_f_parameter, trainable_f_parameter)
 from v32.data import Collator, TrainingSplit
 from v32.full_model import drf_counts, loss_terms, make_model
 from v32.train_runtime import open_checkpoint_run, restore_checkpoint, save_checkpoint, stop_after_update, track_experiment
@@ -32,6 +35,8 @@ def parse_args():
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--mode", choices=("plan", "backward-check", "train"), default="plan")
+    parser.add_argument("--fine-tune", choices=("full", "lora"), default="full")
+    parser.add_argument("--probe-repeats", type=int, default=1, help="Repeat the no-update backward check.")
     parser.add_argument("--micro-batch-size", type=int, default=4, help="Global samples per forward on all devices.")
     parser.add_argument("--accumulation-steps", type=int, default=64)
     parser.add_argument("--fsdp-devices", type=int, default=None, help="Defaults to all visible JAX devices.")
@@ -71,51 +76,62 @@ def parse_args():
         parser.error("Training requires --output")
     if args.mode != "train" and (args.output is not None or args.resume):
         parser.error("--output and --resume require --mode train")
+    if args.probe_repeats < 1 or (args.mode != "backward-check" and args.probe_repeats != 1):
+        parser.error("--probe-repeats is for --mode backward-check")
     if (args.swanlab_require_cloud or args.swanlab_run_id) and args.swanlab_mode == "offline":
         parser.error("--swanlab-require-cloud and --swanlab-run-id need cloud mode")
     return args
 
 
-def make_initializer(spec, scales, tx, ema_decay):
+def make_initializer(spec, scales, tx, ema_decay, *, lora):
     def initialize(key, base_params=None):
         model = make_model(spec, key, scales["xyz_rms_m"], scales["drf_s0_m"])
         graph, params = nnx.split(model, nnx.Param)
         if base_params is not None:
-            params.replace_by_pure_dict(jax.tree.map(lambda value: value.astype(jnp.float32), base_params))
+            params.replace_by_pure_dict(base_params)
+        frozen = nnx.State({})
+        if lora:
+            params, frozen = params.split(trainable_f_parameter, ...)
+            # Start from the base model's behavior, with zero LoRA residuals.
+            params = params.map(lambda path, leaf: leaf.replace(jnp.zeros_like(leaf.value))
+                                if allow_adapter(path, leaf) and adapter_factor(path, "b") else leaf)
+            frozen = jax.tree.map(lambda value: value.astype(jnp.bfloat16), frozen)
         return utils.TrainState(
             step=jnp.int32(0), params=params, model_def=graph, tx=tx, opt_state=tx.init(params),
             ema_decay=ema_decay, ema_params=params if ema_decay is not None else None,
-        )
+        ), frozen
     return initialize
 
 
-def load_base(checkpoint, params_shape, mesh):
+def load_base(checkpoint, params_shape, mesh, *, frozen_only=False):
     """Read to host, validate every official leaf, then place it directly on its shards."""
     base = traverse_util.flatten_dict(openpi_model.restore_params(checkpoint, restore_type=np.ndarray))
     expected = traverse_util.flatten_dict(params_shape.to_pure_dict())
-    expected = {path: shape for path, shape in expected.items() if not str(path[0]).startswith("v32_")}
-    if base.keys() != expected.keys():
+    expected = {path: shape for path, shape in expected.items() if not new_f_parameter(path, shape)}
+    compatible = expected.keys() <= base.keys() if frozen_only else base.keys() == expected.keys()
+    if not compatible:
         missing = sorted(map(str, expected.keys() - base.keys()))
         extra = sorted(map(str, base.keys() - expected.keys()))
         raise ValueError(f"π0.5 base checkpoint keys differ. Missing: {missing[:8]}. Extra: {extra[:8]}.")
-    for path, value in base.items():
-        if value.shape != expected[path].shape:
+    for path, shape in expected.items():
+        if base[path].shape != shape.shape:
             raise ValueError(f"π0.5 base checkpoint shape differs at {path}")
     placement = sharding.fsdp_sharding(expected, mesh)
-    placed = {path: jax.device_put(value, placement[path]) for path, value in base.items()}
+    placed = {path: jax.device_put(np.asarray(base[path], dtype=shape.dtype), placement[path])
+              for path, shape in expected.items()}
     return traverse_util.unflatten_dict(placed)
 
 
-def initialize_from_base(checkpoint, state_shape, state_sharding, initialize, init_key, mesh, replicated):
-    base = load_base(checkpoint, state_shape.params, mesh)
-    placements = jax.tree.map(lambda value: value.sharding, base)
+def initialize_from_base(checkpoint, state_shape, frozen_shape, placements, initialize, init_key, mesh, replicated):
+    base = load_base(checkpoint, nnx.State.merge(state_shape.params, frozen_shape), mesh)
+    base_sharding = jax.tree.map(lambda value: value.sharding, base)
     with sharding.set_mesh(mesh):
-        restore = jax.jit(initialize, donate_argnums=(1,), in_shardings=(replicated, placements),
-                          out_shardings=state_sharding)
+        restore = jax.jit(initialize, donate_argnums=(1,), in_shardings=(replicated, base_sharding),
+                          out_shardings=placements)
         return restore(jax.device_put(init_key, replicated), base)
 
 
-def gradient_functions(state_sharding, batch_sharding, replicated, accumulation_steps):
+def gradient_functions(state_sharding, frozen_sharding, batch_sharding, replicated, accumulation_steps):
     scale = 1. / accumulation_steps
 
     def empty_gradients(params):
@@ -124,16 +140,14 @@ def gradient_functions(state_sharding, batch_sharding, replicated, accumulation_
     def count_batch(key, batch, probe_tau):
         return drf_counts(key, batch, probe_tau=probe_tau)
 
-    def accumulate(state, accumulated, key, batch, denominators, probe_tau):
-        model = nnx.merge(state.model_def, state.params)
-        model.train()
-
-        def objective(policy):
+    def accumulate(state, frozen, accumulated, key, batch, denominators, probe_tau):
+        def objective(params):
+            policy = nnx.merge(state.model_def, params, frozen)
+            policy.train()
             return loss_terms(policy, key, batch, probe_tau=probe_tau,
                               drf_denominators=denominators, fm_weight=scale)
 
-        (loss, info), grads = nnx.value_and_grad(objective, argnums=nnx.DiffState(0, nnx.Param),
-                                               has_aux=True)(model)
+        (loss, info), grads = jax.value_and_grad(objective, has_aux=True)(state.params)
         return jax.tree.map(jnp.add, accumulated, grads), {**info, "loss": loss}
 
     def apply_gradient(state, gradients):
@@ -150,8 +164,9 @@ def gradient_functions(state_sharding, batch_sharding, replicated, accumulation_
                               out_shardings=state_sharding.params)
     count_batch = jax.jit(count_batch, static_argnums=(2,), in_shardings=(replicated, batch_sharding),
                           out_shardings=replicated)
-    accumulate = jax.jit(accumulate, static_argnums=(5,), donate_argnums=(1,),
-                         in_shardings=(state_sharding, state_sharding.params, replicated, batch_sharding, replicated),
+    accumulate = jax.jit(accumulate, static_argnums=(6,), donate_argnums=(2,),
+                         in_shardings=(state_sharding, frozen_sharding, state_sharding.params,
+                                       replicated, batch_sharding, replicated),
                          out_shardings=(state_sharding.params, replicated))
     apply_gradient = jax.jit(apply_gradient, donate_argnums=(0, 1),
                              in_shardings=(state_sharding, state_sharding.params), out_shardings=state_sharding)
@@ -179,7 +194,16 @@ def memory_gib(tree, placement):
     return sum(jax.tree.leaves(sizes)) / 2**30
 
 
-def run_update(state, host_batches, key, micro_count, functions, layout, *, probe_tau=None, stop=None):
+def device_peaks():
+    peaks = {}
+    for device in jax.devices():
+        stats = device.memory_stats() or {}
+        if "peak_bytes_in_use" in stats:
+            peaks[str(device.id)] = round(stats["peak_bytes_in_use"] / 2**30, 3)
+    return peaks
+
+
+def run_update(state, frozen, host_batches, key, micro_count, functions, layout, *, probe_tau=None, stop=None):
     count_batch, empty_gradients, accumulate, apply_gradient = functions
     batch_sharding, replicated = layout
     keys = [jax.device_put(jax.random.fold_in(key, i), replicated) for i in range(micro_count)]
@@ -194,7 +218,8 @@ def run_update(state, host_batches, key, micro_count, functions, layout, *, prob
     for rng, batch in zip(keys, host_batches, strict=True):
         if stop is not None and stop() is not None:
             return state, None
-        grads, info = accumulate(state, grads, rng, jax.device_put(batch, batch_sharding), denominators, probe_tau)
+        grads, info = accumulate(state, frozen, grads, rng, jax.device_put(batch, batch_sharding),
+                                 denominators, probe_tau)
         for name, value in info.items():
             metrics[name] = metrics.get(name, 0.) + float(value)
     metrics["fm"] /= micro_count
@@ -220,6 +245,10 @@ def main():
     if args.mode == "train" and not data.manifest.get("official_coverage"):
         raise ValueError("Formal training requires the verified full official LIBERO manifest")
     spec = config.get_config("pi05_libero").model
+    lora = args.fine_tune == "lora"
+    event = "V32_LORA" if lora else "V32_FULL"
+    if lora:
+        spec = lora_spec(spec)
     device_count = jax.device_count()
     fsdp_devices = device_count if args.fsdp_devices is None else args.fsdp_devices
     if not 1 <= device_count <= 4 or fsdp_devices < 1 or device_count % fsdp_devices:
@@ -237,17 +266,21 @@ def main():
         warmup_steps=args.warmup, peak_lr=args.lr, decay_steps=args.steps, decay_lr=args.end_lr)
     tx = optimizer.create_optimizer(optimizer.AdamW(clip_gradient_norm=1.), schedule)
     ema_decay = args.ema_decay or None
-    initialize = make_initializer(spec, data.scales, tx, ema_decay)
+    initialize = make_initializer(spec, data.scales, tx, ema_decay, lora=lora)
     init_key, train_key = jax.random.split(jax.random.key(args.seed))
     with sharding.set_mesh(mesh):
-        state_shape = jax.eval_shape(initialize, init_key)
+        state_shape, frozen_shape = jax.eval_shape(initialize, init_key)
     state_sharding = sharding.fsdp_sharding(state_shape, mesh)
-    print("V32_FULL_PLAN", json.dumps({
+    frozen_sharding = sharding.fsdp_sharding(frozen_shape, mesh)
+    placements = state_sharding, frozen_sharding
+    print(f"{event}_PLAN", json.dumps({
         "devices": device_count, "backend": jax.default_backend(), "fsdp_devices": fsdp_devices,
         "micro_batch_size": args.micro_batch_size, "accumulation_steps": args.accumulation_steps,
         "effective_batch_size": effective_batch, "trainable_parameters": sum(
             math.prod(x.shape) for x in jax.tree.leaves(state_shape.params)),
-        "persistent_gib_per_device": round(memory_gib(state_shape, state_sharding), 3),
+        "frozen_parameters": sum(math.prod(x.shape) for x in jax.tree.leaves(frozen_shape)),
+        "persistent_gib_per_device": round(memory_gib(state_shape, state_sharding)
+                                           + memory_gib(frozen_shape, frozen_sharding), 3),
         "gradient_buffer_gib_per_device": round(memory_gib(state_shape.params, state_sharding.params), 3),
         "official_coverage": bool(data.manifest.get("official_coverage")), "manifest_rows": len(data.samples),
         "planned_optimizer_updates": args.steps, "optimizer_updates": 0,
@@ -259,68 +292,84 @@ def main():
     checkpoint = project / "models/pi05_base/params"
     backward_check = args.mode == "backward-check"
     micro_count = 1 if backward_check else args.accumulation_steps
-    functions = gradient_functions(state_sharding, batch_sharding, replicated, micro_count)
+    functions = gradient_functions(state_sharding, frozen_sharding, batch_sharding, replicated, micro_count)
     batch_layout = (batch_sharding, replicated)
     if backward_check:
-        state = initialize_from_base(checkpoint, state_shape, state_sharding, initialize, init_key, mesh, replicated)
+        state, frozen = initialize_from_base(checkpoint, state_shape, frozen_shape, placements,
+                                             initialize, init_key, mesh, replicated)
         indices = data.batch_indices(0, args.micro_batch_size, args.seed)
         batches = list(batch_reader(data, collate, indices, args.micro_batch_size))
-        start_time = time.monotonic()
-        with sharding.set_mesh(mesh):
-            _, metrics = run_update(state, batches, train_key, micro_count, functions, batch_layout, probe_tau=.55)
-        peak_gib = {}
-        for device in jax.devices():
-            stats = device.memory_stats() or {}
-            if "peak_bytes_in_use" in stats:
-                peak_gib[str(device.id)] = round(stats["peak_bytes_in_use"] / 2**30, 3)
-        print("V32_FULL_BACKWARD", json.dumps({"optimizer_updates": 0, "samples": len(indices),
-              "elapsed_sec": round(time.monotonic() - start_time, 3), "device_peak_gib": peak_gib, **metrics}),
-              flush=True)
+        for trial in range(args.probe_repeats):
+            start_time = time.monotonic()
+            with sharding.set_mesh(mesh):
+                _, metrics = run_update(state, frozen, batches, train_key, micro_count, functions, batch_layout,
+                                        probe_tau=.55)
+            elapsed = time.monotonic() - start_time
+            print(f"{event}_BACKWARD", json.dumps({"optimizer_updates": 0, "samples": len(indices),
+                  "trial": trial + 1, "elapsed_sec": round(elapsed, 3),
+                  "samples_per_second": len(indices) / max(elapsed, 1e-9),
+                  "device_peak_gib": device_peaks(), **metrics}), flush=True)
         return
 
     output = args.output.resolve()
     assets = checkpoint_assets(project)
     norm_json = normalize.serialize_json(assets.data_config().norm_stats).encode()
-    run = dict(format=CHECKPOINT_FORMAT, group="F", manifest_sha256=data.digest, scales=data.scales,
+    run = dict(format=LORA_CHECKPOINT_FORMAT if lora else CHECKPOINT_FORMAT, group="F",
+               manifest_sha256=data.digest, scales=data.scales,
                norm_stats_sha256=hashlib.sha256(norm_json).hexdigest(),
                base_metadata_sha256=hashlib.sha256((checkpoint / "_METADATA").read_bytes()).hexdigest(),
                device_count=device_count, fsdp_devices=fsdp_devices, micro_batch_size=args.micro_batch_size,
                accumulation_steps=micro_count, effective_batch_size=effective_batch, seed=args.seed, steps=args.steps,
                peak_lr=args.lr, end_lr=args.end_lr, warmup_steps=args.warmup, ema_decay=ema_decay,
                save_every=args.save_every, save_every_minutes=args.save_every_minutes, keep_period=args.keep_period)
+    if lora:
+        run.update(paligemma_variant=spec.paligemma_variant, action_expert_variant=spec.action_expert_variant,
+                   frozen_parameter_dtype="bfloat16", trainable_parameters="lora_v32_action_time")
     with open_checkpoint_run(output, run, resume=args.resume, keep_period=args.keep_period) as manager:
         latest = manager.latest_step()
         if latest is None:
-            state = initialize_from_base(checkpoint, state_shape, state_sharding, initialize, init_key, mesh, replicated)
+            state, frozen = initialize_from_base(checkpoint, state_shape, frozen_shape, placements,
+                                                 initialize, init_key, mesh, replicated)
         else:
             target = jax.tree.map(lambda value, place: jax.ShapeDtypeStruct(value.shape, value.dtype, sharding=place),
                                   state_shape, state_sharding)
             state = restore_checkpoint(manager, target, latest)
+            frozen = frozen_shape
+            if lora:
+                frozen.replace_by_pure_dict(load_base(checkpoint, frozen_shape, mesh, frozen_only=True))
             if int(state.step) != latest:
                 raise ValueError(f"Checkpoint folder step {latest} differs from its training state")
 
         start = int(state.step)
         if args.resume:
-            print("V32_FULL_RESUME", json.dumps({"last_completed_step": start, "checkpoint_step": latest}), flush=True)
+            print(f"{event}_RESUME", json.dumps({"last_completed_step": start, "checkpoint_step": latest}),
+                  flush=True)
         if start == args.steps:
             return
         interval_sec = 60 * args.save_every_minutes
         last_saved = start
         last_save = time.monotonic()
         learning_rate = schedule.create()
-        with track_experiment(project, output, run, project=args.swanlab_project, workspace=args.swanlab_workspace,
-                              mode=args.swanlab_mode, run_id=args.swanlab_run_id,
-                              require_cloud=args.swanlab_require_cloud) as tracker, stop_after_update() as stop:
+        def load_batches(step):
+            indices = data.batch_indices(step, effective_batch, args.seed)
+            return list(batch_reader(data, collate, indices, args.micro_batch_size))
+
+        with (track_experiment(project, output, run, project=args.swanlab_project, workspace=args.swanlab_workspace,
+                               mode=args.swanlab_mode, run_id=args.swanlab_run_id,
+                               require_cloud=args.swanlab_require_cloud) as tracker,
+              stop_after_update() as stop, ThreadPoolExecutor(max_workers=1) as reader):
             if args.swanlab_require_cloud:
                 tracker.log({"train/samples": start * effective_batch}, step=start)
+            pending = reader.submit(load_batches, start)
             for step in range(start, args.steps):
                 if stop() is not None:
                     break
                 t0 = time.monotonic()
-                indices = data.batch_indices(step, effective_batch, args.seed)
-                batches = list(batch_reader(data, collate, indices, args.micro_batch_size))
+                batches = pending.result()
+                if step + 1 < args.steps:
+                    pending = reader.submit(load_batches, step + 1)
                 with sharding.set_mesh(mesh):
-                    state, metrics = run_update(state, batches, jax.random.fold_in(train_key, step), micro_count,
+                    state, metrics = run_update(state, frozen, batches, jax.random.fold_in(train_key, step), micro_count,
                                                 functions, batch_layout, stop=stop)
                 if metrics is None:
                     break
@@ -331,23 +380,23 @@ def main():
                               samples_per_second=effective_batch / max(elapsed, 1e-9),
                               learning_rate=float(learning_rate(step)), **metrics)
                 timed_save = interval_sec > 0 and time.monotonic() - last_save >= interval_sec
-                if (completed in (1, args.steps) or completed % args.save_every == 0 or timed_save
+                if ((completed == 1 and not lora) or completed == args.steps or completed % args.save_every == 0 or timed_save
                         or stop() is not None):
-                    save_checkpoint(manager, state, assets, completed)
+                    save_checkpoint(manager, state, assets, completed, event=f"{event}_CHECKPOINT")
                     last_saved = completed
                     last_save = time.monotonic()
-                print("V32_FULL_STEP", json.dumps(record), flush=True)
+                print(f"{event}_STEP", json.dumps(record), flush=True)
                 if tracker is not None:
                     tracker.log({f"train/{name}": value for name, value in record.items() if name != "step"},
                                 step=completed)
 
             completed = int(state.step)
             if completed > last_saved:
-                save_checkpoint(manager, state, assets, completed)
+                save_checkpoint(manager, state, assets, completed, event=f"{event}_CHECKPOINT")
             if stop() is not None and completed < args.steps:
-                print("V32_FULL_STOPPED", json.dumps({"step": completed, "signal": stop()}), flush=True)
+                print(f"{event}_STOPPED", json.dumps({"step": completed, "signal": stop()}), flush=True)
                 raise SystemExit(128 + stop())
-            print("V32_FULL_DONE", completed, flush=True)
+            print(f"{event}_DONE", completed, flush=True)
 
 
 if __name__ == "__main__":

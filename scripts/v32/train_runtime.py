@@ -1,4 +1,4 @@
-"""Checkpoint ownership, stop handling and SwanLab for full V3.2 training."""
+"""Checkpoint ownership, stop handling and SwanLab for V3.2 training."""
 
 from contextlib import contextmanager
 import fcntl
@@ -59,12 +59,12 @@ def open_checkpoint_run(output, run, *, resume, keep_period):
             yield manager
 
 
-def save_checkpoint(manager, state, assets, step):
+def save_checkpoint(manager, state, assets, step, *, event="V32_FULL_CHECKPOINT"):
     checkpoints.save_state(manager, state, assets, step)
     manager.wait_until_finished()
     if manager.latest_step() != step:
         raise RuntimeError(f"Checkpoint step {step} was not committed")
-    print("V32_FULL_CHECKPOINT", step, flush=True)
+    print(event, step, flush=True)
 
 
 def restore_checkpoint(manager, target, step):

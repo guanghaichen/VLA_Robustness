@@ -1,6 +1,7 @@
 """F or G fine-tuning on one Donau CUDA 11 node."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
 import fcntl
@@ -109,14 +110,14 @@ def trainable_parameters(policy):
     return [param for param in policy.parameters() if param.requires_grad]
 
 
-def ema_to_cpu(parameters):
-    return [param.detach().to(device="cpu", copy=True) for param in parameters]
+def copy_shards(tensors, device):
+    return [tensor.detach().to(device=device, copy=True) for tensor in tensors]
 
 
 @torch.no_grad()
 def update_ema(ema, parameters, decay):
     for avg, param in zip(ema, parameters, strict=True):
-        avg.lerp_(param.detach().cpu(), 1. - decay)
+        avg.lerp_(param.detach(), 1. - decay)
 
 
 def checkpoint_step(output):
@@ -135,7 +136,7 @@ def restore_training(output, step, rank, policy, opt):
         for param, saved in zip(trainable_parameters(policy), state["parameters"], strict=True):
             param.copy_(saved)
     opt.load_state_dict(state["optimizer"])
-    return state["ema"]
+    return copy_shards(state["ema"], next(policy.parameters()).device)
 
 
 def save_training(output, step, rank, policy, opt, ema, *, event="A100_F_CHECKPOINT"):
@@ -143,10 +144,10 @@ def save_training(output, step, rank, policy, opt, ema, *, event="A100_F_CHECKPO
     if rank == 0:
         pending.mkdir(exist_ok=True)
     dist.barrier()
-    # Save the original FP32 rank-local shards after the optimizer update.
+    # Save FP32 rank-local shards on the host for compatibility with existing checkpoints.
     torch.save({"step": step, "layout": snapshot_shapes(policy),
-                "parameters": ema_to_cpu(trainable_parameters(policy)),
-                "optimizer": opt.state_dict(), "ema": ema}, pending / f"rank-{rank}.pt")
+                "parameters": copy_shards(trainable_parameters(policy), "cpu"),
+                "optimizer": opt.state_dict(), "ema": copy_shards(ema, "cpu")}, pending / f"rank-{rank}.pt")
     dist.barrier()
     if rank == 0:
         write_json(pending / "complete.json", {"step": step, "world_size": dist.get_world_size()})
@@ -235,7 +236,7 @@ def run(args, rank, world, device):
     policy, train_key, num_params = registered_policy(root, spec, data.scales, args.seed, device,
                                                      args.synthetic_base, args.group)
     trained = trainable_parameters(policy)
-    # Keep the accumulation and Adam moments in FP32. Store the FP32 EMA on host.
+    # Keep the accumulation, Adam moments and rank-local EMA in FP32.
     opt = torch.optim.AdamW(trained, lr=args.lr, betas=(.9, .95), eps=1e-8,
                             weight_decay=1e-10, foreach=False)
     schedule = optimizer.CosineDecaySchedule(warmup_steps=args.warmup, peak_lr=args.lr,
@@ -256,26 +257,37 @@ def run(args, rank, world, device):
                 write_json(output / "run.json", metadata)
         dist.barrier()
         start = checkpoint_step(output) if args.resume else 0
-        ema = (restore_training(output, start, rank, policy, opt) if start else ema_to_cpu(trained))
+        ema = restore_training(output, start, rank, policy, opt) if start else copy_shards(trained, device)
         end = last_saved = start
         last_save = time.monotonic()
         monitor = nullcontext() if probe or rank != 0 else track_experiment(
             root, output, metadata, project=args.swanlab_project, require_cloud=args.swanlab_require_cloud)
-        with monitor as swanlab, stop_after_update() as stop:
+
+        def load_step(step):
+            started = time.monotonic()
+            counts = torch.zeros((2, 2), dtype=torch.int64)
+            step_key = jax.random.fold_in(train_key, step)
+            indices = data.batch_indices(step, effective, args.seed)
+            batches = []
+            for i in range(micros):
+                offset = i * args.micro_batch_size + rank * per_rank
+                key = jax.random.fold_in(step_key, i)
+                batch, valid = prepare_batch(data, collate, indices[offset:offset + per_rank], key, probe=probe,
+                                             global_size=args.micro_batch_size, start=rank * per_rank)
+                batches.append(batch)
+                counts += valid
+            return batches, counts, time.monotonic() - started
+
+        with monitor as swanlab, stop_after_update() as stop, ThreadPoolExecutor(max_workers=1) as reader:
             dist.barrier()
+            pending = reader.submit(load_step, start) if start < timesteps else None
             for step in range(start, timesteps):
                 t0 = time.monotonic()
-                counts = torch.zeros((2, 2), dtype=torch.int64, device=device)
-                step_key = jax.random.fold_in(train_key, step)
-                indices = data.batch_indices(step, effective, args.seed)
-                batches = []
-                for i in range(micros):
-                    offset = i * args.micro_batch_size + rank * per_rank
-                    key = jax.random.fold_in(step_key, i)
-                    batch, valid = prepare_batch(data, collate, indices[offset:offset + per_rank], key, probe=probe,
-                                                 global_size=args.micro_batch_size, start=rank * per_rank)
-                    batches.append(batch)
-                    counts += valid.to(device)
+                batches, counts, input_prepare_sec = pending.result()
+                loaded_at = time.monotonic()
+                if step + 1 < timesteps:
+                    pending = reader.submit(load_step, step + 1)
+                counts = counts.to(device)
                 dist.all_reduce(counts)
                 metrics = torch.zeros(3, device=device)
                 opt.zero_grad(set_to_none=True)
@@ -292,6 +304,7 @@ def run(args, rank, world, device):
                     metrics += torch.stack((fm.detach() / micros, drf.detach(), pairs.detach().float()))
                 else:
                     grad_norm = float(policy.clip_grad_norm_(1.0))
+                    gradients_at = time.monotonic()
                     if not math.isfinite(grad_norm) or grad_norm == 0:
                         raise FloatingPointError(f"Invalid full-model gradient norm: {grad_norm}")
                     lr = float(schedule(step))
@@ -305,12 +318,22 @@ def run(args, rank, world, device):
                     if not all(math.isfinite(value) for value in (fm, drf)):
                         raise FloatingPointError("Nonfinite F loss")
                     end = step + 1
-                    peak = torch.tensor(torch.cuda.max_memory_allocated() / 2**30, device=device)
-                    dist.all_reduce(peak, op=dist.ReduceOp.MAX)
-                    elapsed = time.monotonic() - t0
+                    memory = torch.tensor((torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()),
+                                          dtype=torch.int64, device=device)
+                    by_rank = [torch.empty_like(memory) for _ in range(world)]
+                    dist.all_gather(by_rank, memory)
+                    card_memory = (torch.stack(by_rank).cpu() / 2**30).tolist()
+                    updated_at = time.monotonic()
                     log = dict(step=end, loss=fm + .1 * drf, fm=fm, drf=drf, pairs=int(pairs),
                                grad_norm=grad_norm, learning_rate=lr, samples=end*effective,
-                               samples_per_second=effective/elapsed, peak_gib=float(peak), trainable=num_params)
+                               samples_per_second=effective / (updated_at - t0),
+                               peak_gib=max(allocated for allocated, _ in card_memory),
+                               input_prepare_sec=input_prepare_sec, input_wait_sec=loaded_at - t0,
+                               gradients_sec=gradients_at - loaded_at,
+                               optimizer_ema_sec=updated_at - gradients_at, trainable=num_params)
+                    for card, (allocated, reserved) in enumerate(card_memory):
+                        log[f"card{card}_peak_allocated_gib"] = allocated
+                        log[f"card{card}_peak_reserved_gib"] = reserved
                     if rank == 0:
                         print(f"{event}_PROBE_OK" if probe else f"{event}_STEP", json.dumps(log), flush=True)
                         if swanlab is not None:

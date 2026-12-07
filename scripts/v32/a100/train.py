@@ -245,7 +245,8 @@ def main():
 def run(args, rank, world, device):
     probe = args.mode == "probe"
     root = args.root.resolve()
-    data = TrainingSplit(args.manifest)
+    receipts = args.manifest.resolve().parent / "a100_verified_file_states.json"
+    data = TrainingSplit(args.manifest, audited_shards=json.loads(receipts.read_text()) if receipts.is_file() else None)
     if not probe or args.probe_training_inputs:
         report = json.loads((data.path.parent / "a100_verified.json").read_text())
         if not data.manifest.get("official_coverage") or report["manifest_sha256"] != data.digest:

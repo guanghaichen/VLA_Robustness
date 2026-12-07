@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 
 from v32.official_libero import check_official_coverage
-from v32.shards import load_fields, sha256
+from v32.shards import load_fields, sha256, shard_file_state
+from v32.train_runtime import write_json
 
 
 def verify(root, reference=None):
@@ -29,17 +30,23 @@ def verify(root, reference=None):
 
     def verify_shard(record):
         path = data / record["path"]
+        state = shard_file_state(path)
         if sha256(path) != record["sha256"]:
             raise ValueError(f"Training shard checksum differs: {path}")
         fields = load_fields(path)
         if any(len(value) != record["rows"] for value in fields.values()):
             raise ValueError(f"Inconsistent row count: {path}")
-        return record["rows"]
+        if state != shard_file_state(path):
+            raise RuntimeError(f"Training shard changed during verification: {path}")
+        return record["rows"], (record["path"], state)
 
     rows = 0
+    file_states = {}
     with ThreadPoolExecutor(max_workers=4) as threads:
-        for idx, count in enumerate(threads.map(verify_shard, manifest["shards"]), 1):
+        for idx, (count, receipt) in enumerate(threads.map(verify_shard, manifest["shards"]), 1):
             rows += count
+            path, state = receipt
+            file_states[path] = state
             if idx % 512 == 0:
                 print(f"A100_DATA_VERIFIED_SHARDS {idx}", flush=True)
     if rows != len(manifest["samples"]):
@@ -48,6 +55,7 @@ def verify(root, reference=None):
     pending = data / ".a100_verified.partial"
     pending.write_text(json.dumps(result, indent=2) + "\n")
     pending.replace(data / "a100_verified.json")
+    write_json(data / "a100_verified_file_states.json", dict(manifest_sha256=digest, file_states=file_states))
     print("A100_DATA_VERIFIED", json.dumps(result), flush=True)
     return result
 

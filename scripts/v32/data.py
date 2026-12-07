@@ -16,7 +16,7 @@ from openpi.shared import normalize
 from openpi.training import config
 
 from v32.official_libero import check_official_coverage
-from v32.shards import load_fields, sha256
+from v32.shards import load_fields, sha256, shard_file_state
 
 CAMERAS = ("agentview", "robot0_eye_in_hand")
 GEOMETRY_FIELDS = ("patch_xyz_m", "patch_valid", "pair_left", "pair_right", "pair_valid",
@@ -24,7 +24,7 @@ GEOMETRY_FIELDS = ("patch_xyz_m", "patch_valid", "pair_left", "pair_right", "pai
 
 
 class TrainingSplit:
-    def __init__(self, path):
+    def __init__(self, path, *, audited_shards=None):
         self.path = Path(path).resolve()
         raw = self.path.read_bytes()
         self.digest = hashlib.sha256(raw).hexdigest()
@@ -52,6 +52,9 @@ class TrainingSplit:
                 raise ValueError(f"Invalid locked {field} scale")
         self.cached = OrderedDict()
         self.checked_files = set()
+        self.audited_shards = {}
+        if audited_shards is not None and audited_shards["manifest_sha256"] == self.digest:
+            self.audited_shards = audited_shards["file_states"]
         self.cached_order = None
         self.order_key = None
 
@@ -64,7 +67,9 @@ class TrainingSplit:
             if not path.is_relative_to(self.path.parent):
                 raise ValueError(f"Shard must be inside the data directory: {path}")
             if rel not in self.checked_files:
-                if sha256(path) != self.shards[rel]["sha256"]:
+                verified_state = self.audited_shards.get(rel)
+                unchanged = verified_state is not None and verified_state == shard_file_state(path)
+                if not unchanged and sha256(path) != self.shards[rel]["sha256"]:
                     raise ValueError(f"Incorrect shard checksum: {path}")
                 self.checked_files.add(rel)
             data = load_fields(path)

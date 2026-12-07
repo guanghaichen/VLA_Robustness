@@ -13,6 +13,11 @@ def sha256(path):
         return digest.hexdigest()
 
 
+def shard_file_state(path):
+    info = path.stat()
+    return [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
 def load_fields(path):
     if path.suffix == ".npy":
         rows = np.load(path, mmap_mode="r", allow_pickle=False)

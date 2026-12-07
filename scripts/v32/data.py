@@ -89,11 +89,12 @@ class TrainingSplit:
 
 
 class Collator:
-    def __init__(self, project, spec):
+    def __init__(self, project, spec, *, prompt_slots=None):
         asset = project/"models/pi05_libero/assets/physical-intelligence/libero"
         self.to_libero = libero_policy.LiberoInputs(model_type=spec.model_type)
         self.normalization = transforms.Normalize(normalize.load(asset),use_quantiles=True)
         self.transforms = config.ModelTransformFactory()(spec).inputs
+        self.prompt_slots = prompt_slots
 
     def __call__(self, rows, *, geometry, host=False):
         prepared = []
@@ -107,6 +108,12 @@ class Collator:
             data = self.normalization(data)
             for apply in self.transforms:
                 data = apply(data)
+            if self.prompt_slots is not None:
+                limit = self.prompt_slots
+                if np.any(data["tokenized_prompt_mask"][limit:]):
+                    raise ValueError(f"Prompt exceeds the configured {limit} language slots: {sample['prompt']}")
+                data["tokenized_prompt"] = data["tokenized_prompt"][:limit]
+                data["tokenized_prompt_mask"] = data["tokenized_prompt_mask"][:limit]
             prepared.append(data)
         asarray = np.asarray if host else jnp.asarray
         batch = jax.tree.map(lambda *x: asarray(np.stack(x)), *prepared)

@@ -37,6 +37,7 @@ def parse_args():
     parser.add_argument("--mode", choices=("plan", "backward-check", "train"), default="plan")
     parser.add_argument("--fine-tune", choices=("full", "lora"), default="full")
     parser.add_argument("--probe-repeats", type=int, default=1, help="Repeat the no-update backward check.")
+    parser.add_argument("--prompt-slots", type=int, help="Keep this many token slots, rejecting any lost live token.")
     parser.add_argument("--micro-batch-size", type=int, default=4, help="Global samples per forward on all devices.")
     parser.add_argument("--accumulation-steps", type=int, default=64)
     parser.add_argument("--fsdp-devices", type=int, default=None, help="Defaults to all visible JAX devices.")
@@ -249,6 +250,8 @@ def main():
     event = "V32_LORA" if lora else "V32_FULL"
     if lora:
         spec = lora_spec(spec)
+    if args.prompt_slots is not None and not 0 < args.prompt_slots <= spec.max_token_len:
+        raise ValueError(f"--prompt-slots must be between 1 and {spec.max_token_len}")
     device_count = jax.device_count()
     fsdp_devices = device_count if args.fsdp_devices is None else args.fsdp_devices
     if not 1 <= device_count <= 4 or fsdp_devices < 1 or device_count % fsdp_devices:
@@ -288,7 +291,7 @@ def main():
     if args.mode == "plan":
         return
 
-    collate = Collator(project, spec)
+    collate = Collator(project, spec, prompt_slots=args.prompt_slots)
     checkpoint = project / "models/pi05_base/params"
     backward_check = args.mode == "backward-check"
     micro_count = 1 if backward_check else args.accumulation_steps
@@ -325,6 +328,8 @@ def main():
     if lora:
         run.update(paligemma_variant=spec.paligemma_variant, action_expert_variant=spec.action_expert_variant,
                    frozen_parameter_dtype="bfloat16", trainable_parameters="lora_v32_action_time")
+    if args.prompt_slots is not None:
+        run["prompt_slots"] = args.prompt_slots
     with open_checkpoint_run(output, run, resume=args.resume, keep_period=args.keep_period) as manager:
         latest = manager.latest_step()
         if latest is None:

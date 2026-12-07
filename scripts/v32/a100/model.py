@@ -111,7 +111,7 @@ class VisionBlock(Weights):
             qkv.append(projected.unflatten(-1, kernel.shape[1:]).transpose(1, 2))
         q, k, v = qkv
         if self.use_sdpa:
-            with torch.backends.cuda.sdp_kernel(enable_math=False):
+            with torch.backends.cuda.sdp_kernel(enable_flash=False, enable_math=False):
                 encoded = F.scaled_dot_product_attention(q, k, v)
         else:
             weights = ((q * q.shape[-1] ** -0.5) @ k.transpose(-1, -2)).softmax(dim=-1)
@@ -178,23 +178,29 @@ def writeback(logits, values, pairs, action_count):
     return torch.cat((logits[..., :-action_count, :], action.scatter_add(-1, index, delta)), dim=-2)
 
 
-def apply_scene_geometry(logits, queries, raw_keys, rotary, prefix_len, action_len, scene, final):
-    points = scene.xyz.shape[1]
-    if final:
-        raw = raw_keys[:, :points].float()
-        delta = (scene.xyz @ scene.key_projection).reshape_as(raw)
-        delta = torch.where(scene.valid[..., None, None], delta, 0.)
-        keys = apply_rope(raw + delta, tuple(factor[:, :points] for factor in rotary)).to(raw_keys.dtype)
-        action_logits = torch.einsum("btkgh,bskh->bkgts", queries[:, -action_len:].float(), keys.float())
-        action_logits = torch.cat((action_logits, logits[..., -action_len:, points:]), dim=-1)
-        return torch.cat((logits[..., :-action_len, :], action_logits), dim=-2), None
-
-    scores = logits[..., prefix_len-SCENE_QUERIES:prefix_len, :points]
+def scene_shift(scores, scene):
     live = scene.valid[:, None, None, None]
     weights = scores.masked_fill(~live, torch.finfo(torch.float32).min).softmax(dim=-1)
     weights = torch.where(live, weights, 0.)
     centers = torch.einsum("bkgsi,bid->bkgsd", weights, scene.xyz).mean(dim=(1, 2))
-    return logits, centers @ scene.sq_projection
+    return centers @ scene.sq_projection
+
+
+def adjust_action_logits(logits, queries, raw_keys, rotary, action_len, scene):
+    points = scene.xyz.shape[1]
+    raw = raw_keys[:, :points].float()
+    delta = (scene.xyz @ scene.key_projection).reshape_as(raw)
+    delta = torch.where(scene.valid[..., None, None], delta, 0.)
+    keys = apply_rope(raw + delta, tuple(factor[:, :points] for factor in rotary)).to(raw_keys.dtype)
+    action_logits = torch.einsum("btkgh,bskh->bkgts", queries[:, -action_len:].float(), keys.float())
+    action_logits = torch.cat((action_logits, logits[..., -action_len:, points:]), dim=-1)
+    return torch.cat((logits[..., :-action_len, :], action_logits), dim=-2)
+
+
+def aligned_attention_bias(mask, dtype):
+    keys = mask.shape[-1]
+    padded = F.pad(mask[:, None], (0, -keys % 8), value=False)
+    return (padded.logical_not().to(dtype) * -2.3819763e38)[..., :keys]
 
 
 class JointBlock(Weights):
@@ -211,7 +217,7 @@ class JointBlock(Weights):
             setattr(self, name, pack(self.get_buffer(name)).contiguous())
         self.packed_frozen = True
 
-    def forward(self, prefix, suffix, rotary, mask, condition, pairs, readout_keys, scene=None):
+    def forward(self, prefix, suffix, rotary, mask, condition, pairs, readout_keys, scene=None, attention_bias=None):
         normalized, gates = zip(self.rms(prefix, "pre_attention_norm"),
                                 self.rms(suffix, "pre_attention_norm_1", condition), strict=True)
         projected = []
@@ -227,21 +233,36 @@ class JointBlock(Weights):
             k, v = kv.unbind(dim=-3)
             projected.append((query, k, v))
         q, k, v = (torch.cat(experts, dim=1) for experts in zip(*projected, strict=True))
-        q = apply_rope(q, rotary) * (q.shape[-1] ** -0.5)
+        rotated_queries = apply_rope(q, rotary)
         raw_keys = k
         k = apply_rope(k, rotary)
-        q = q.unflatten(-2, (k.shape[-2], -1))
-        logits = torch.einsum("btkgh,bskh->bkgts", q.float(), k.float())
+        q = (rotated_queries * (rotated_queries.shape[-1] ** -0.5)).unflatten(-2, (k.shape[-2], -1))
         shift = None
-        if scene is not None:
-            logits, shift = apply_scene_geometry(logits, q, raw_keys, rotary, prefix.shape[1],
-                                                 suffix.shape[1], scene, readout_keys is not None)
         selected = None
-        if readout_keys is not None:
-            logits = writeback(logits, v, pairs, suffix.shape[1])
-            selected = logits_at(logits[..., -suffix.shape[1]:, :], readout_keys)
-        probability = logits.masked_fill(~mask[:, None, None], -2.3819763e38).softmax(dim=-1).to(v.dtype)
-        encoded = torch.einsum("bkgts,bskh->btkgh", probability, v).flatten(-3)
+        if attention_bias is not None and readout_keys is None:
+            groups = q.shape[-2]
+            keys = k.repeat_interleave(groups, dim=2).transpose(1, 2)
+            values = v.repeat_interleave(groups, dim=2).transpose(1, 2)
+            with torch.backends.cuda.sdp_kernel(enable_flash=False, enable_math=False):
+                encoded = F.scaled_dot_product_attention(rotated_queries.transpose(1, 2), keys, values,
+                                                         attn_mask=attention_bias)
+            encoded = encoded.transpose(1, 2).flatten(-2)
+            sq = q[:, prefix.shape[1] - SCENE_QUERIES:prefix.shape[1]]
+            points = k[:, :scene.xyz.shape[1]]
+            shift = scene_shift(torch.einsum("btkgh,bskh->bkgts", sq.float(), points.float()), scene)
+        else:
+            logits = torch.einsum("btkgh,bskh->bkgts", q.float(), k.float())
+            if scene is not None:
+                if readout_keys is not None:
+                    logits = adjust_action_logits(logits, q, raw_keys, rotary, suffix.shape[1], scene)
+                else:
+                    sq_logits = logits[..., prefix.shape[1] - SCENE_QUERIES:prefix.shape[1], :scene.xyz.shape[1]]
+                    shift = scene_shift(sq_logits, scene)
+            if readout_keys is not None:
+                logits = writeback(logits, v, pairs, suffix.shape[1])
+                selected = logits_at(logits[..., -suffix.shape[1]:, :], readout_keys)
+            probability = logits.masked_fill(~mask[:, None, None], -2.3819763e38).softmax(dim=-1).to(v.dtype)
+            encoded = torch.einsum("bkgts,bskh->btkgh", probability, v).flatten(-3)
         chunks = encoded.split((prefix.shape[1], suffix.shape[1]), dim=1)
         outputs = []
         for x, a, gate, expert, cond in zip((prefix, suffix), chunks, gates, ("", "_1"),
@@ -305,7 +326,7 @@ def split_layers(tree):
 
 
 class Policy(Weights):
-    def __init__(self, params, scales, *, dtype=torch.bfloat16, fast_kernels=False):
+    def __init__(self, params, scales, *, dtype=torch.bfloat16, fast_kernels=False, fused_joint=False):
         llm = params["PaliGemma"]["llm"]
         img = params["PaliGemma"]["img"]
         root = {key: value for key, value in params.items() if key != "PaliGemma"}
@@ -324,6 +345,7 @@ class Policy(Weights):
         self.xyz_scale = float(scales["xyz_rms_m"])
         self.drf_scale = float(scales["drf_s0_m"])
         self.scene_queries = "v4_sq" in root
+        self.fused_joint = fused_joint
         if self.scene_queries:
             self.embedding.freeze_weights(lambda _: True)
             self.freeze_weights(lambda path: path[:2] == ("final_norms", "final_norm"))
@@ -373,9 +395,10 @@ class Policy(Weights):
         attention = allowed & (order[None, None, :] <= order[None, :, None])
         positions = all_valid.long().cumsum(dim=-1) - 1
         rotary = rotary_factors(positions, self.head_dim)
+        bias = aligned_attention_bias(attention, dtype) if self.fused_joint else None
         for i, block in enumerate(self.joint):
             readout = keys if i == len(self.joint) - 1 else None
-            prefix, suffix, selected = block(prefix, suffix, rotary, attention, time, pairs, readout, scene)
+            prefix, suffix, selected = block(prefix, suffix, rotary, attention, time, pairs, readout, scene, bias)
         prefix = self.rms(prefix, "final_norms/final_norm")[0]
         suffix = self.rms(suffix, "final_norms/final_norm_1", time)[0]
         drf = self.drf(selected, prefix, suffix, keys, valid, active, geometry["drf_target_m"], counts)

@@ -30,29 +30,35 @@ def milliseconds(fn):
 
 
 def device_status():
-    fields = "name,uuid,driver_version,memory.total,memory.used,utilization.gpu,power.limit,clocks.current.sm,clocks.max.sm"
+    fields = "name,uuid,driver_version,memory.total,memory.used,utilization.gpu,power.limit,clocks.current.sm,clocks.max.sm,compute_mode"
     print("A100_GPU_STATUS", smi(fields, "gpu"), flush=True)
-    own, others = [], []
+    own, others = {}, {}
     processes = smi("pid,used_gpu_memory", "compute-apps")
     for row in processes.splitlines():
         pid, _, memory = row.partition(",")
         if pid.strip().isdigit():
-            (own if int(pid) == os.getpid() else others).append(memory.strip())
+            (own if int(pid) == os.getpid() else others)[int(pid)] = int(memory.strip())
     free, total = torch.cuda.mem_get_info()
     print("A100_GPU_MEMORY", json.dumps(dict(own_mib=own, others_mib=others, free_gib=free / 2**30,
                                            total_gib=total / 2**30)), flush=True)
+    if os.getpid() not in own:
+        raise RuntimeError("NVML could not match the current CUDA process to the allocation")
+    return others
 
 
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--micro-batch", type=int, default=16)
+    parser.add_argument("--require-idle", action="store_true")
     args = parser.parse_args()
     if torch.cuda.device_count() != 1 or "A100" not in torch.cuda.get_device_name(0):
         raise RuntimeError("The diagnostic requires a single allocated A100")
     a = torch.ones(1, device="cuda")
     torch.cuda.synchronize()
-    device_status()
+    contenders = device_status()
+    if args.require_idle and contenders:
+        raise SystemExit("A100_GPU_BUSY: pre-existing CUDA context on the allocated device")
     del a
     rows = args.micro_batch * (512 + 200 + 8)
     shape = (rows, 2048, 16384)

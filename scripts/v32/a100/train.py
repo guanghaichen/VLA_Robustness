@@ -54,6 +54,10 @@ def parse_args():
     parser.add_argument("--checkpoint-blocks", choices=("all", "joint", "vision", "none"), default="all")
     parser.add_argument("--fast-kernels", action="store_true",
                         help="Pack frozen projections and use fused SigLIP attention.")
+    parser.add_argument("--fused-joint-attention", action="store_true",
+                        help="Use fused attention in G layers that do not expose action logits.")
+    parser.add_argument("--keep-joint-activations", type=int, default=0,
+                        help="Retain activations for this many final joint blocks.")
     parser.add_argument("--profile-step", type=int, default=0,
                         help="Print the CUDA operator timings for this probe step.")
     parser.add_argument("--synthetic-base", action="store_true", help="Use the exact parameter shapes for a memory probe.")
@@ -83,6 +87,10 @@ def parse_args():
         parser.error("Training already uses augmented inputs")
     if args.profile_step and (args.mode != "probe" or not 1 <= args.profile_step <= args.probe_updates):
         parser.error("A profiler step must be inside a probe")
+    if args.fused_joint_attention and args.group != "G":
+        parser.error("The fused joint path requires G")
+    if args.keep_joint_activations < 0:
+        parser.error("The number of retained layers cannot be negative")
     return args
 
 
@@ -186,13 +194,17 @@ def registered_policy(root, spec, scales, args, device, world):
     else:
         base = openpi_model.restore_params(root / "models/pi05_base/params", restore_type=np.ndarray)
     extra = jax.device_get(new_parameters(spec, jax.random.fold_in(init_key, 1), group=group))
-    model = Policy({**base, **extra}, scales, fast_kernels=args.fast_kernels)
+    model = Policy({**base, **extra}, scales, fast_kernels=args.fast_kernels,
+                   fused_joint=args.fused_joint_attention)
     trainable = sum(p.numel() for p in trainable_parameters(model))
     frozen = sum(value.numel() for name, value in model.named_buffers() if name.split(".")[-1].startswith("frozen__"))
     expected = (845_027_892, 2_508_531_712) if group == "G" else (3_353_542_452, 0)
     if (trainable, frozen) != expected or any(not param.requires_grad for param in model.parameters()):
         raise ValueError(f"Unexpected π0.5 {group} parameter layout: trainable={trainable}, frozen={frozen}")
     del base, extra
+    if args.keep_joint_activations > len(model.joint):
+        raise ValueError("Cannot retain more joint blocks than the model has")
+    retained = set(list(model.joint)[len(model.joint) - args.keep_joint_activations:])
     if world == 1:
         model.to(device)
     else:
@@ -204,7 +216,7 @@ def registered_policy(root, spec, scales, args, device, world):
     if checkpoint_types:
         apply_activation_checkpointing(model, checkpoint_wrapper_fn=lambda block: checkpoint_wrapper(
             block, checkpoint_impl=CheckpointImpl.NO_REENTRANT, preserve_rng_state=False),
-            check_fn=lambda block: isinstance(block, checkpoint_types))
+            check_fn=lambda block: isinstance(block, checkpoint_types) and block not in retained)
     return model, train_key, trainable
 
 
@@ -258,6 +270,10 @@ def run(args, rank, world, device):
         metadata.update(tf32=args.tf32, checkpoint_blocks=args.checkpoint_blocks)
     if args.fast_kernels:
         metadata["fast_kernels"] = True
+    if args.fused_joint_attention:
+        metadata["fused_joint_attention"] = True
+    if args.keep_joint_activations:
+        metadata["keep_joint_activations"] = args.keep_joint_activations
     if args.group == "G" and not args.synthetic_base:
         metadata["base_metadata_sha256"] = hashlib.sha256(
             (root / "models/pi05_base/params/_METADATA").read_bytes()).hexdigest()

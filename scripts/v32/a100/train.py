@@ -1,4 +1,4 @@
-"""Full-parameter F fine-tuning on one Donau CUDA 11 node."""
+"""F or G fine-tuning on one Donau CUDA 11 node."""
 
 import argparse
 from contextlib import nullcontext
@@ -39,6 +39,7 @@ def parse_args():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--mode", choices=("probe", "train"), default="probe")
+    parser.add_argument("--group", choices=("F", "G"), default="F")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--micro-batch-size", type=int, default=4)
@@ -101,7 +102,11 @@ def prepare_batch(split, collate, indices, rng, *, probe, global_size=None, star
 
 
 def snapshot_shapes(policy):
-    return [(name, tuple(param.shape)) for name, param in policy.named_parameters()]
+    return [(name, tuple(param.shape)) for name, param in policy.named_parameters() if param.requires_grad]
+
+
+def trainable_parameters(policy):
+    return [param for param in policy.parameters() if param.requires_grad]
 
 
 def ema_to_cpu(parameters):
@@ -127,19 +132,20 @@ def restore_training(output, step, rank, policy, opt):
     if state["step"] != step or state["layout"] != layout:
         raise ValueError(f"Cannot restore sharding layout from {source}")
     with torch.no_grad():
-        for param, saved in zip(policy.parameters(), state["parameters"], strict=True):
+        for param, saved in zip(trainable_parameters(policy), state["parameters"], strict=True):
             param.copy_(saved)
     opt.load_state_dict(state["optimizer"])
     return state["ema"]
 
 
-def save_training(output, step, rank, policy, opt, ema):
+def save_training(output, step, rank, policy, opt, ema, *, event="A100_F_CHECKPOINT"):
     pending = output / f".{step}.partial"
     if rank == 0:
         pending.mkdir(exist_ok=True)
     dist.barrier()
     # Save the original FP32 rank-local shards after the optimizer update.
-    torch.save({"step": step, "layout": snapshot_shapes(policy), "parameters": ema_to_cpu(policy.parameters()),
+    torch.save({"step": step, "layout": snapshot_shapes(policy),
+                "parameters": ema_to_cpu(trainable_parameters(policy)),
                 "optimizer": opt.state_dict(), "ema": ema}, pending / f"rank-{rank}.pt")
     dist.barrier()
     if rank == 0:
@@ -148,30 +154,33 @@ def save_training(output, step, rank, policy, opt, ema):
         for old in output.iterdir():
             if old.name.isdecimal() and int(old.name) < step and (old / "complete.json").is_file():
                 shutil.rmtree(old)
-        print(f"A100_F_CHECKPOINT {step}", flush=True)
+        print(f"{event} {step}", flush=True)
     dist.barrier()
 
 
-def registered_policy(root, spec, scales, seed, device, synthetic):
+def registered_policy(root, spec, scales, seed, device, synthetic, group):
     init_key, train_key = jax.random.split(jax.random.key(seed))
     if synthetic:
-        skeleton = nnx.eval_shape(lambda key: make_model(spec, key, scales["xyz_rms_m"], scales["drf_s0_m"]), init_key)
+        skeleton = nnx.eval_shape(lambda key: make_model(spec, key, scales["xyz_rms_m"], scales["drf_s0_m"],
+                                                         group=group), init_key)
         _, params = nnx.split(skeleton, nnx.Param)
         base = jax.tree.map(lambda x: np.broadcast_to(np.float32(0.), x.shape), params.to_pure_dict())
     else:
         base = openpi_model.restore_params(root / "models/pi05_base/params", restore_type=np.ndarray)
-    extra = jax.device_get(new_parameters(spec, jax.random.fold_in(init_key, 1)))
+    extra = jax.device_get(new_parameters(spec, jax.random.fold_in(init_key, 1), group=group))
     model = Policy({**base, **extra}, scales)
     count = sum(p.numel() for p in model.parameters())
-    if count != 3_353_542_452 or any(not p.requires_grad for p in model.parameters()):
-        raise ValueError(f"Unexpected number of π0.5 F trainable weights: {count}")
+    trainable = sum(p.numel() for p in trainable_parameters(model))
+    if (group == "F" and (count != 3_353_542_452 or trainable != count)) or (group == "G" and trainable == count):
+        raise ValueError(f"Unexpected π0.5 {group} parameter layout: {trainable}/{count}")
     del base, extra
     model = FSDP(model, device_id=device, limit_all_gathers=True,
+                 use_orig_params=group == "G",
                  auto_wrap_policy=lambda module, recurse, nonwrapped_numel: recurse or isinstance(module, SHARD_UNITS))
     apply_activation_checkpointing(model, checkpoint_wrapper_fn=lambda block: checkpoint_wrapper(
         block, checkpoint_impl=CheckpointImpl.NO_REENTRANT), check_fn=lambda block: isinstance(
             block, (JointBlock, VisionBlock)))
-    return model, train_key, count
+    return model, train_key, trainable
 
 
 def main():
@@ -209,17 +218,24 @@ def run(args, rank, world, device):
     per_rank = args.micro_batch_size // world
     norm_path = root / "models/pi05_libero/assets/physical-intelligence/libero"
     norm_json = normalize.serialize_json(normalize.load(norm_path)).encode()
-    metadata = dict(format="opoa-v32-f-torch-fsdp-v1", group="F", manifest_sha256=data.digest, scales=data.scales,
+    checkpoint_format = "opoa-v4-g-torch-fsdp-v1" if args.group == "G" else "opoa-v32-f-torch-fsdp-v1"
+    event = f"A100_{args.group}"
+    metadata = dict(format=checkpoint_format, group=args.group, manifest_sha256=data.digest, scales=data.scales,
                     norm_stats_sha256=hashlib.sha256(norm_json).hexdigest(), world_size=world,
                     micro_batch_size=args.micro_batch_size, accumulation_steps=args.accumulation_steps,
                     effective_batch_size=args.micro_batch_size * args.accumulation_steps, steps=args.steps,
                     warmup_steps=args.warmup, peak_lr=args.lr, ema_decay=args.ema, seed=args.seed)
+    if args.group == "G" and not args.synthetic_base:
+        metadata["base_metadata_sha256"] = hashlib.sha256(
+            (root / "models/pi05_base/params/_METADATA").read_bytes()).hexdigest()
     if rank == 0:
-        print("A100_F_PLAN", json.dumps({**metadata, "mode": args.mode, "frames": len(data.samples),
+        print(f"{event}_PLAN", json.dumps({**metadata, "mode": args.mode, "frames": len(data.samples),
                                        "synthetic_base": args.synthetic_base}), flush=True)
-    policy, train_key, num_params = registered_policy(root, spec, data.scales, args.seed, device, args.synthetic_base)
+    policy, train_key, num_params = registered_policy(root, spec, data.scales, args.seed, device,
+                                                     args.synthetic_base, args.group)
+    trained = trainable_parameters(policy)
     # Keep the accumulation and Adam moments in FP32. Store the FP32 EMA on host.
-    opt = torch.optim.AdamW(policy.parameters(), lr=args.lr, betas=(.9, .95), eps=1e-8,
+    opt = torch.optim.AdamW(trained, lr=args.lr, betas=(.9, .95), eps=1e-8,
                             weight_decay=1e-10, foreach=False)
     schedule = optimizer.CosineDecaySchedule(warmup_steps=args.warmup, peak_lr=args.lr,
                                               decay_steps=args.steps, decay_lr=args.lr).create()
@@ -239,7 +255,7 @@ def run(args, rank, world, device):
                 write_json(output / "run.json", metadata)
         dist.barrier()
         start = checkpoint_step(output) if args.resume else 0
-        ema = (restore_training(output, start, rank, policy, opt) if start else ema_to_cpu(policy.parameters()))
+        ema = (restore_training(output, start, rank, policy, opt) if start else ema_to_cpu(trained))
         end = last_saved = start
         last_save = time.monotonic()
         monitor = nullcontext() if probe or rank != 0 else track_experiment(
@@ -281,7 +297,7 @@ def run(args, rank, world, device):
                     for group in opt.param_groups:
                         group["lr"] = lr
                     opt.step()
-                    update_ema(ema, policy.parameters(), args.ema)
+                    update_ema(ema, trained, args.ema)
                     dist.all_reduce(metrics)
                     fm, drf, pairs = (float(value) for value in metrics)
                     fm /= world
@@ -295,18 +311,19 @@ def run(args, rank, world, device):
                                grad_norm=grad_norm, learning_rate=lr, samples=end*effective,
                                samples_per_second=effective/elapsed, peak_gib=float(peak), trainable=num_params)
                     if rank == 0:
-                        print("A100_F_PROBE_OK" if probe else "A100_F_STEP", json.dumps(log), flush=True)
+                        print(f"{event}_PROBE_OK" if probe else f"{event}_STEP", json.dumps(log), flush=True)
                         if swanlab is not None:
                             swanlab.log({f"train/{k}": v for k, v in log.items() if k != "step"}, step=end)
                     timed = args.save_every_minutes > 0 and time.monotonic() - last_save >= 60 * args.save_every_minutes
-                    if not probe and (end in (1, args.steps) or end % args.save_every == 0 or timed):
-                        save_training(output, end, rank, policy, opt, ema)
+                    if not probe and ((end == 1 and args.group == "F") or end == args.steps
+                                      or end % args.save_every == 0 or timed):
+                        save_training(output, end, rank, policy, opt, ema, event=f"{event}_CHECKPOINT")
                         last_saved = end
                         last_save = time.monotonic()
                     continue
                 break
         if not probe and end > last_saved:
-            save_training(output, end, rank, policy, opt, ema)
+            save_training(output, end, rank, policy, opt, ema, event=f"{event}_CHECKPOINT")
 
 
 if __name__ == "__main__":

@@ -5,13 +5,13 @@ source /opt/batch/cli/envs/profile.env
 mode=${1:-probe}
 if (( $# )); then shift; fi
 case "$mode" in
-    probe) timeout=600 ;;
-    train)
+    probe|g-probe) timeout=600 ;;
+    train|g-train)
         test -s "$root/data/opoa_v32/official_mix/a100_verified.json"
         test -s "$root/models/pi05_base/.transfer_verified"
         timeout=0
         ;;
-    *) echo "Use probe or train" >&2; exit 2 ;;
+    *) echo "Use probe, train, g-probe or g-train" >&2; exit 2 ;;
 esac
 test -s "$root/configs/core_ready.json"
 stamp=$(date '+%Y%m%d_%H%M%S')

@@ -135,17 +135,17 @@ def metrics(rows, cases, split):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--policy', choices=('official', 'F'), default='official')
-    parser.add_argument('--checkpoint', type=Path, help='Required for F. Defaults to the official LIBERO checkpoint.')
+    parser.add_argument('--policy', choices=('official', 'F', 'G'), default='official')
+    parser.add_argument('--checkpoint', type=Path, help='Required for F and G. Defaults to the official checkpoint.')
     parser.add_argument('--category', choices=('all', 'camera'), default='all',
                         help='All 10,030 variants, or the 1,599 published Camera Viewpoints variants.')
     parser.add_argument('--max-cases', type=int, help='Evaluate a prefix of the selected cases for a smoke run.')
     parser.add_argument('--seed', type=int, default=7)
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
-    use_geometry = args.policy == 'F'
+    use_geometry = args.policy in ('F', 'G')
     if use_geometry and args.checkpoint is None:
-        parser.error('--policy F requires --checkpoint')
+        parser.error('--policy F and G require --checkpoint')
     if use_geometry:
         from v32 import inference as f_policy
     assert os.environ.get('UU_BENCHMARK') == 'libero_plus', 'Use the Plus shell entry point'
@@ -195,12 +195,16 @@ def main():
     if args.max_cases is not None:
         protocol['max_cases'] = args.max_cases
     if use_geometry:
-        _, model_protocol, _ = f_policy.checkpoint_protocol(checkpoint)
-        protocol.update(policy_config='opoa-v32-f-full-v1', v32_checkpoint=model_protocol,
+        run, model_protocol, _ = f_policy.checkpoint_protocol(checkpoint, expected_group=args.policy)
+        protocol.update(policy_config=run['format'], v32_checkpoint=model_protocol,
                         depth='same simulator observation as RGB')
         for name in ('pointmap.py', 'inference.py', 'full_model.py', 'model.py'):
             rel = f'scripts/v32/{name}'
             protocol['code_sha256'][rel] = hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
+        if args.policy == 'G':
+            for name in ('attention.py', 'parameters.py'):
+                rel = f'scripts/v4/{name}'
+                protocol['code_sha256'][rel] = hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
     config = out / 'run_config.json'
     if config.exists():
         assert args.resume, 'Use --resume for an existing output directory'

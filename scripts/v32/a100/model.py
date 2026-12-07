@@ -1,6 +1,7 @@
-"""CUDA 11 implementation of the pinned JAX F model and its checkpoint layout."""
+"""CUDA 11 implementation of the joint geometry policies."""
 
 import math
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -9,6 +10,7 @@ from torch.nn import functional as F
 
 from openpi.models.model import IMAGE_KEYS
 from v32.model import GRID
+from v4.parameters import SCENE_QUERIES, parameter_group
 
 
 def flatten(tree, prefix=""):
@@ -108,6 +110,13 @@ class TextEmbedding(Weights):
         return (F.embedding(tokens, table) * math.sqrt(table.shape[-1])).to(dtype)
 
 
+class SceneGeometry(NamedTuple):
+    xyz: torch.Tensor
+    valid: torch.Tensor
+    sq_projection: torch.Tensor
+    key_projection: torch.Tensor
+
+
 def tokens_at(x, indices):
     batch = torch.arange(len(x), device=x.device).view(-1, *([1] * (indices.ndim - 1)))
     return x[batch, indices]
@@ -145,8 +154,27 @@ def writeback(logits, values, pairs, action_count):
     return torch.cat((logits[..., :-action_count, :], action.scatter_add(-1, index, delta)), dim=-2)
 
 
+def apply_scene_geometry(logits, queries, raw_keys, positions, prefix_len, action_len, scene, final):
+    points = scene.xyz.shape[1]
+    if final:
+        raw = raw_keys[:, :points].float()
+        delta = (scene.xyz @ scene.key_projection).reshape_as(raw)
+        delta = torch.where(scene.valid[..., None, None], delta, 0.)
+        keys = apply_rope(raw + delta, positions[:, :points]).to(raw_keys.dtype)
+        action_logits = torch.einsum("btkgh,bskh->bkgts", queries[:, -action_len:].float(), keys.float())
+        action_logits = torch.cat((action_logits, logits[..., -action_len:, points:]), dim=-1)
+        return torch.cat((logits[..., :-action_len, :], action_logits), dim=-2), None
+
+    scores = logits[..., prefix_len-SCENE_QUERIES:prefix_len, :points]
+    live = scene.valid[:, None, None, None]
+    weights = scores.masked_fill(~live, torch.finfo(torch.float32).min).softmax(dim=-1)
+    weights = torch.where(live, weights, 0.)
+    centers = torch.einsum("bkgsi,bid->bkgsd", weights, scene.xyz).mean(dim=(1, 2))
+    return logits, centers @ scene.sq_projection
+
+
 class JointBlock(Weights):
-    def forward(self, prefix, suffix, positions, mask, condition, pairs, readout_keys):
+    def forward(self, prefix, suffix, positions, mask, condition, pairs, readout_keys, scene=None):
         normalized, gates = zip(self.rms(prefix, "pre_attention_norm"),
                                 self.rms(suffix, "pre_attention_norm_1", condition), strict=True)
         projected = []
@@ -159,9 +187,14 @@ class JointBlock(Weights):
             projected.append((query, k, v))
         q, k, v = (torch.cat(experts, dim=1) for experts in zip(*projected, strict=True))
         q = apply_rope(q, positions) * (q.shape[-1] ** -0.5)
+        raw_keys = k
         k = apply_rope(k, positions)
         q = q.unflatten(-2, (k.shape[-2], -1))
         logits = torch.einsum("btkgh,bskh->bkgts", q.float(), k.float())
+        shift = None
+        if scene is not None:
+            logits, shift = apply_scene_geometry(logits, q, raw_keys, positions, prefix.shape[1],
+                                                 suffix.shape[1], scene, readout_keys is not None)
         selected = None
         if readout_keys is not None:
             logits = writeback(logits, v, pairs, suffix.shape[1])
@@ -180,6 +213,9 @@ class JointBlock(Weights):
             activations = F.gelu(F.linear(norm, gate_weight.T), approximate="tanh") * F.linear(norm, up_weight.T)
             y = F.linear(activations, self.w(f"{ff}/linear", x.dtype).T)
             outputs.append(x + (y if gate is None else y * gate))
+        if shift is not None:
+            obs, sq = outputs[0][:, :-SCENE_QUERIES], outputs[0][:, -SCENE_QUERIES:]
+            outputs[0] = torch.cat((obs, sq + shift.to(sq.dtype)), dim=1)
         return outputs[0], outputs[1], selected
 
 
@@ -240,34 +276,52 @@ class Policy(Weights):
         self.compute_dtype = dtype
         self.xyz_scale = float(scales["xyz_rms_m"])
         self.drf_scale = float(scales["drf_s0_m"])
+        self.scene_queries = "v4_sq" in root
+        if self.scene_queries:
+            self.embedding.requires_grad_(False)
+            self.values["final_norms__final_norm__scale"].requires_grad_(False)
+            for block in self.joint:
+                for name, parameter in block.values.items():
+                    path = ("PaliGemma", "llm", "layers", *name.split("__"))
+                    parameter.requires_grad_(parameter_group(path) != "gemma")
 
     def forward(self, images, image_masks, tokens, token_mask, actions, noise, tau, geometry, counts):
         live, pairs, keys, valid, active = geometry_masks(image_masks, geometry, tau)
         dtype = self.compute_dtype
-        vision = self.image_stem(torch.cat([images[key] for key in IMAGE_KEYS]), dtype)
+        camera_keys = IMAGE_KEYS[:2] if self.scene_queries else IMAGE_KEYS
+        vision = self.image_stem(torch.cat([images[key] for key in camera_keys]), dtype)
         for block in self.vision:
             vision = block(vision)
         vision = self.linear(self.norm(vision, "vision_head/norm"), "vision_head/projection")
-        vision = torch.cat(vision.chunk(len(IMAGE_KEYS)), dim=1)
-        camera_tokens = vision.shape[1] // len(IMAGE_KEYS)
+        vision = torch.cat(vision.chunk(len(camera_keys)), dim=1)
+        camera_tokens = vision.shape[1] // len(camera_keys)
         xyz = torch.where(live[..., None], geometry["patch_xyz_m"], 0.).flatten(1, 2) / self.xyz_scale
-        shift = (xyz @ self.w("v32_geometry_projection")).to(dtype)
-        prefix = torch.cat((vision[:, :shift.shape[1]] + shift, vision[:, shift.shape[1]:],
-                            self.embedding(tokens.long(), dtype)), dim=1)
-        pm = torch.cat([image_masks[key][:, None].expand(-1, camera_tokens) for key in IMAGE_KEYS] + [token_mask], dim=1)
+        scene = None
+        prefix_text = self.embedding(tokens.long(), dtype)
+        pm = torch.cat([image_masks[key][:, None].expand(-1, camera_tokens) for key in camera_keys] + [token_mask], dim=1)
+        if self.scene_queries:
+            queries = self.w("v4_sq", dtype).unsqueeze(0).expand(vision.shape[0], -1, -1)
+            prefix = torch.cat((vision, prefix_text, queries), dim=1)
+            boundary = pm.shape[1]
+            pm = F.pad(pm, (0, SCENE_QUERIES), value=True)
+            scene = SceneGeometry(xyz, live.flatten(1), self.w("v4_sq_projection"), self.w("v4_key_projection"))
+        else:
+            shift = (xyz @ self.w("v32_geometry_projection")).to(dtype)
+            prefix = torch.cat((vision[:, :shift.shape[1]] + shift, vision[:, shift.shape[1]:], prefix_text), dim=1)
+            boundary = pm.shape[1]
         mixture = tau[:, None, None] * noise + (1 - tau[:, None, None]) * actions
         suffix = self.linear(mixture, "action_in_proj").to(dtype)
         time = F.silu(self.linear(angular_time(tau, suffix.shape[-1]), "time_mlp_in"))
         time = F.silu(self.linear(time, "time_mlp_out"))
         all_valid = F.pad(pm, (0, suffix.shape[1]), value=True)
-        masked_prefix_rows = F.pad(pm, (0, suffix.shape[1]), value=False)
-        in_suffix = torch.arange(all_valid.shape[1], device=prefix.device) >= pm.shape[1]
+        indices = torch.arange(all_valid.shape[1], device=prefix.device)
+        order = (indices >= boundary).int() + (indices >= pm.shape[1]).int()
         allowed = all_valid[:, :, None] & all_valid[:, None, :]
-        attention = allowed & ~(masked_prefix_rows[:, :, None] & in_suffix[None, None, :])
+        attention = allowed & (order[None, None, :] <= order[None, :, None])
         positions = all_valid.long().cumsum(dim=-1) - 1
         for i, block in enumerate(self.joint):
             readout = keys if i == len(self.joint) - 1 else None
-            prefix, suffix, selected = block(prefix, suffix, positions, attention, time, pairs, readout)
+            prefix, suffix, selected = block(prefix, suffix, positions, attention, time, pairs, readout, scene)
         prefix = self.rms(prefix, "final_norms/final_norm")[0]
         suffix = self.rms(suffix, "final_norms/final_norm_1", time)[0]
         drf = self.drf(selected, prefix, suffix, keys, valid, active, geometry["drf_target_m"], counts)

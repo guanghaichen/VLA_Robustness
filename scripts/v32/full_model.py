@@ -1,4 +1,4 @@
-"""π0.5 runtime for the matched baseline and V3.2 F."""
+"""π0.5 runtime for the matched baseline, V3.2 F and V4.0 G."""
 
 from functools import cache
 import math
@@ -14,12 +14,21 @@ from openpi.models.pi0 import Pi0, make_attn_mask
 
 from v32.model import (GRID, gather_tokens, normalize_patch_xyz, pair_mask, prefix_geometry,
                        preprocess_rgbd_observation, v32_gemma, value_gate)
+from v4.attention import SceneGeometry, append_scene
+from v4.parameters import SCENE_QUERIES
 
 
-def new_parameters(spec, rng, *, include_drf=True):
-    """Initialize the F-only leaves without materializing baseline weights."""
+def new_parameters(spec, rng, *, group="F", include_drf=True):
+    """Initialize the added leaves without materializing baseline weights."""
     vision = gemma.get_config(spec.paligemma_variant)
-    extra = {"v32_geometry_projection": jnp.zeros((3, vision.width), jnp.float32)}
+    if group == "G":
+        extra = dict(
+            v4_sq=.01 * jax.random.normal(jax.random.fold_in(rng, 7), (SCENE_QUERIES, vision.width)),
+            v4_sq_projection=jnp.zeros((3, vision.width), jnp.float32),
+            v4_key_projection=jnp.zeros((3, vision.num_kv_heads * vision.head_dim), jnp.float32),
+        )
+    else:
+        extra = {"v32_geometry_projection": jnp.zeros((3, vision.width), jnp.float32)}
     if include_drf:
         action = gemma.get_config(spec.action_expert_variant)
         shapes = dict(readout=(vision.num_heads, 4), mean_key=(vision.width, 16),
@@ -51,11 +60,13 @@ class FullPi05(Pi0):
         self.drf_s0_m = drf_s0_m
         self.variants = spec.paligemma_variant, spec.action_expert_variant, spec.dtype
         self.libero_lora = group == "F" and spec.paligemma_variant == "gemma_2b_lora"
-        if group == "F":
-            extra = new_parameters(spec, jax.random.fold_in(rng, 1), include_drf=include_drf)
-            self.v32_geometry_projection = nnx.Param(extra["v32_geometry_projection"])
-            if include_drf:
-                self.v32_drf_head = nnx.Dict({k: nnx.Param(v) for k, v in extra["v32_drf_head"].items()})
+        if group in ("F", "G"):
+            extra = new_parameters(spec, jax.random.fold_in(rng, 1), group=group, include_drf=include_drf)
+            head = extra.pop("v32_drf_head", None)
+            for name, value in extra.items():
+                setattr(self, name, nnx.Param(value))
+            if head is not None:
+                self.v32_drf_head = nnx.Dict({key: nnx.Param(value) for key, value in head.items()})
 
     def _variables(self):
         bridge = self.PaliGemma.llm
@@ -64,7 +75,7 @@ class FullPi05(Pi0):
         )
 
     def _prefix(self, observation, geometry):
-        if self.libero_lora and geometry is not None:
+        if self.group == "G" or (self.libero_lora and geometry is not None):
             # LIBERO provides two cameras. The masked placeholder has no live keys.
             keys = ("base_0_rgb", "left_wrist_0_rgb")
             observation = observation.replace(
@@ -78,25 +89,45 @@ class FullPi05(Pi0):
         cells = GRID**2
         xyz = geometry["patch_xyz_m"].reshape(batch, 2*cells, 3)
         valid = geometry["patch_valid"].reshape(batch, 2*cells)
-        prefix, live = prefix_geometry(prefix, mask, xyz, valid, self.v32_geometry_projection.value,
-                                       self.xyz_rms_m)
+        if self.group == "G":
+            cameras = mask[:, :2*cells].reshape(batch, 2, cells).all(axis=-1)
+            _, live = normalize_patch_xyz(xyz.reshape(batch, 2, cells, 3), valid.reshape(batch, 2, cells),
+                                          cameras, self.xyz_rms_m)
+            prefix, mask, ar = append_scene(prefix, mask, ar, self.v4_sq.value)
+        else:
+            prefix, live = prefix_geometry(prefix, mask, xyz, valid, self.v32_geometry_projection.value,
+                                           self.xyz_rms_m)
         pairs = pair_mask(geometry["pair_left"], geometry["pair_right"], geometry["pair_valid"], live)
         return prefix, mask, ar, live, pairs
 
+    def _scene_geometry(self, geometry, live):
+        if self.group != "G":
+            return None
+        xyz = jnp.where(live[..., None], geometry["patch_xyz_m"], 0.).reshape(live.shape[0], -1, 3)
+        return SceneGeometry(xyz / self.xyz_rms_m, live.reshape(live.shape[0], -1),
+                             self.v4_sq_projection.value, self.v4_key_projection.value)
+
     def compute_loss(self, rng, observation, actions, *, train=False, geometry=None):
-        """Compute the scalar V3.2 loss through the standard model method."""
+        """Compute the scalar training loss through the standard model method."""
         return loss_terms(self, rng, (observation, actions, geometry), train=train)[0]
 
     def sample_actions(self, rng, observation, *, geometry=None, num_steps=10, noise=None):
         """Sample normalized actions with the pinned native π0.5 Euler loop."""
-        if self.group == "pi05" or geometry is None:
+        if self.group == "pi05" or (self.group == "F" and geometry is None):
             return super().sample_actions(rng, observation, num_steps=num_steps, noise=noise)
         obs = preprocess_rgbd_observation(None, observation, train=False)
-        prefix, pm, pa, _, pairs = self._prefix(obs, geometry)
+        if geometry is None:
+            batch, cells = obs.state.shape[0], GRID**2
+            geometry = dict(patch_xyz_m=jnp.zeros((batch, 2, cells, 3), jnp.float32),
+                            patch_valid=jnp.zeros((batch, 2, cells), bool),
+                            pair_left=jnp.zeros((batch, cells), jnp.int32),
+                            pair_right=jnp.zeros((batch, cells), jnp.int32),
+                            pair_valid=jnp.zeros((batch, cells), bool))
+        prefix, pm, pa, live, pairs = self._prefix(obs, geometry)
         llm = fused_llm(*self.variants)
         variables = self._variables()
         _, kv_cache = llm.apply(variables, [prefix, None], jnp.cumsum(pm, axis=1)-1,
-                                make_attn_mask(pm, pa))
+                                make_attn_mask(pm, pa), scene=self._scene_geometry(geometry, live))
         alpha = value_gate(kv_cache[1][-1], pairs)
         dt = -1.0 / num_steps
         if noise is None:
@@ -120,8 +151,10 @@ class FullPi05(Pi0):
 
 def make_model(spec, rng, xyz_rms_m, drf_s0_m, *, group="F", include_drf=True):
     """Construct an unsharded model or an abstract skeleton inside JAX tracing."""
-    if group not in ("pi05", "F") or not spec.pi05 or spec.discrete_state_input:
-        raise ValueError("Expected the matched pi05_libero baseline or group F")
+    if group not in ("pi05", "F", "G") or not spec.pi05 or spec.discrete_state_input:
+        raise ValueError("Expected the matched pi05_libero baseline or a geometry model")
+    if group == "G" and (spec.paligemma_variant, spec.action_expert_variant) != ("gemma_2b", "gemma_300m"):
+        raise ValueError("V4 G uses the original π0.5 VLM and action expert")
     if not all(math.isfinite(scale) and scale >= 1e-6 for scale in (xyz_rms_m, drf_s0_m)):
         raise ValueError("Use fixed positive train-split scales in meters")
     return FullPi05(spec, rng, float(xyz_rms_m), float(drf_s0_m), group=group, include_drf=include_drf)
@@ -136,11 +169,12 @@ def create_full_model(project, spec, group, seed, scales, *, checkpoint_params=N
     if checkpoint_params is None:
         checkpoint = project/"models/pi05_base/params"
         params = openpi_model.restore_params(checkpoint, restore_type=np.ndarray)
-        if group == "F":
-            params = {**params, **new_parameters(spec, jax.random.fold_in(key, 1), include_drf=include_drf)}
+        if group in ("F", "G"):
+            params = {**params, **new_parameters(spec, jax.random.fold_in(key, 1),
+                                                group=group, include_drf=include_drf)}
     else:
         params = dict(checkpoint_params)
-        if not include_drf and group == "F":
+        if not include_drf and group in ("F", "G"):
             params.pop("v32_drf_head", None)
     target = traverse_util.flatten_dict(expected.to_pure_dict())
     loaded = traverse_util.flatten_dict(params)
@@ -236,13 +270,14 @@ def loss_terms(model, rng, batch, *, train=True, probe_tau=None, drf_denominator
     input_mask = jnp.concatenate((pm, sm), axis=1)
     attention = make_attn_mask(input_mask, jnp.concatenate((pa, sa)))
     positions = jnp.cumsum(input_mask, axis=1)-1
-    if model.group == "F":
+    if model.group in ("F", "G"):
         if geometry is None or not hasattr(model, "v32_drf_head"):
-            raise ValueError("F loss needs a training model and aligned DRF labels")
+            raise ValueError("The geometry loss requires a training model and aligned DRF labels")
         keys, usable, active = _label_mask(geometry, live, tau)
         llm = fused_llm(*model.variants)
         result, capture = llm.apply(model._variables(), [prefix, suffix], positions, attention, [None, condition],
-                                    pairs=pairs, readout_keys=keys, mutable=["v32"])
+                                    pairs=pairs, readout_keys=keys, scene=model._scene_geometry(geometry, live),
+                                    mutable=["v32"])
         (prefix_out, suffix_out), _ = result
         selected = capture["v32"]["layers"]["attn"]["selected"][0][-1]
         drf = _drf_objective(selected, prefix_out, suffix_out, keys, usable, active,

@@ -11,6 +11,9 @@ import jax
 import jax.numpy as jnp
 from openpi.models import gemma, model
 
+from v4.attention import adjust_attention
+from v4.parameters import SCENE_QUERIES
+
 GRID = 16
 PINNED_GEMMA_SHA256 = "7e42ada4ae7e9995f0ef3e33a0c224758323c2015e2d9d72ec15726a8a001d2a"
 
@@ -112,10 +115,19 @@ def v32_gemma():
             raise ValueError(f"Unexpected pinned Gemma source near {old[:64]}")
         edited = edited.replace(old, new)
 
+    attention_args = "final_layer, pairs, cached_alpha, readout_keys, scene"
     edit("def __call__(self, xs, positions, attn_mask, kv_cache):",
-         "def __call__(self, xs, positions, attn_mask, kv_cache, final_layer, pairs, cached_alpha, readout_keys):")
+         f"def __call__(self, xs, positions, attn_mask, kv_cache, {attention_args}):")
+    edit("        k = _apply_rope(k, positions=positions)",
+         "        raw_keys = k\n        k = _apply_rope(k, positions=positions)")
     marker = "        masked_logits = jnp.where"
-    edit(marker, """        if pairs is not None and xs[1] is not None:
+    edit(marker, """        cache_keys = k
+        sq_shift = None
+        if scene is not None and xs[0] is not None:
+            logits, cache_keys, sq_shift = adjust_attention(
+                logits, q, k, raw_keys, positions, xs, scene, final_layer, _apply_rope
+            )
+        if pairs is not None and xs[1] is not None:
             logits = jax.lax.cond(
                 final_layer, lambda: writeback(logits, v, pairs, xs[1].shape[1], cached_alpha)[0],
                 lambda: logits,
@@ -128,23 +140,30 @@ def v32_gemma():
             )
             self.sow("v32", "selected", selected)
 """ + marker)
+    edit("        return out, (k, v)", "        return out, (cache_keys, v), sq_shift")
     edit("adarms_cond, deterministic=True):  # noqa: FBT002",
-         "adarms_cond, deterministic, final_layer, pairs, cached_alpha, readout_keys):  # noqa: FBT002")
-    edit("attn(pre_attn, positions, attn_mask, kv_cache)",
-         "attn(pre_attn, positions, attn_mask, kv_cache, final_layer, pairs, cached_alpha, readout_keys)")
+         f"adarms_cond, deterministic, {attention_args}):  # noqa: FBT002")
+    edit("post_attn, kv_cache = attn(pre_attn, positions, attn_mask, kv_cache)",
+         f"post_attn, kv_cache, sq_shift = attn(pre_attn, positions, attn_mask, kv_cache, {attention_args})")
+    edit("        return xs, kv_cache\n",
+         "        if sq_shift is not None:\n"
+         "            xs[0] = xs[0].at[:, -SCENE_QUERIES:, :].add(sq_shift)\n"
+         "        return xs, kv_cache\n")
     edit('variable_axes={"params": 0},', 'variable_axes={"params": 0, "v32": 0},')
     edit("            ),  # 0=kv_cache, 1=positions, 2=mask, 3=adarms_cond, 4=deterministic",
-         "                0,\n                nn.broadcast,\n                nn.broadcast,\n                nn.broadcast,\n            ),")
+         "                0,\n" + "                nn.broadcast,\n" * 4 + "            ),")
     edit("        deterministic: bool = True,\n    ) -> tuple[Sequence",
          "        deterministic: bool = True,\n        pairs=None,\n        cached_alpha=None,\n"
-         "        readout_keys=None,\n    ) -> tuple[Sequence")
+         "        readout_keys=None,\n        scene=None,\n    ) -> tuple[Sequence")
     edit("self.layers(embedded, kv_cache, positions, mask, adarms_cond, deterministic)",
          "self.layers(embedded, kv_cache, positions, mask, adarms_cond, deterministic, "
-         "jnp.arange(self.configs[0].depth) == self.configs[0].depth - 1, pairs, cached_alpha, readout_keys)")
+         "jnp.arange(self.configs[0].depth) == self.configs[0].depth - 1, pairs, cached_alpha, readout_keys, scene)")
     module = types.ModuleType("_opoa_v32_gemma")
     module.__file__ = str(path)
     module.writeback = writeback
     module.gather_last = gather_last
+    module.adjust_attention = adjust_attention
+    module.SCENE_QUERIES = SCENE_QUERIES
     sys.modules[module.__name__] = module
     exec(compile(edited, str(path), "exec"), module.__dict__)
     return module, hashlib.sha256(source.encode()).hexdigest()

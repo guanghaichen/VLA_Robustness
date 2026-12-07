@@ -110,8 +110,8 @@ def verified_weights(checkpoint, out):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--policy', choices=('official', 'F'), default='official')
-    parser.add_argument('--checkpoint', type=Path, help='Required for F. Defaults to the official LIBERO checkpoint.')
+    parser.add_argument('--policy', choices=('official', 'F', 'G'), default='official')
+    parser.add_argument('--checkpoint', type=Path, help='Required for F and G. Defaults to the official checkpoint.')
     parser.add_argument('--suites', default=','.join(SUITES))
     parser.add_argument('--trials-per-task', type=int, default=50)
     parser.add_argument('--max-tasks', type=int, default=10)
@@ -119,9 +119,9 @@ def main():
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--video-mode', choices=['all', 'failure-and-first', 'none'], default='none')
     args = parser.parse_args()
-    use_geometry = args.policy == 'F'
+    use_geometry = args.policy in ('F', 'G')
     if use_geometry and args.checkpoint is None:
-        parser.error('--policy F requires --checkpoint')
+        parser.error('--policy F and G require --checkpoint')
     if use_geometry:
         from v32 import inference as f_policy
     suites = args.suites.split(',')
@@ -156,11 +156,14 @@ def main():
         'resume_unit': 'whole task; partial attempts are retained but excluded from final results'}
     source_digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     if use_geometry:
-        _, model_protocol, _ = f_policy.checkpoint_protocol(checkpoint)
-        protocol.update(policy_config='opoa-v32-f-full-v1', v32_checkpoint=model_protocol,
+        run, model_protocol, _ = f_policy.checkpoint_protocol(checkpoint, expected_group=args.policy)
+        protocol.update(policy_config=run['format'], v32_checkpoint=model_protocol,
                         depth='same simulator observation as RGB',
                         v32_code_sha256={name: hashlib.sha256((ROOT / 'scripts/v32' / name).read_bytes()).hexdigest()
                                          for name in ('pointmap.py', 'inference.py', 'full_model.py', 'model.py')})
+        if args.policy == 'G':
+            protocol['v4_code_sha256'] = {name: hashlib.sha256((ROOT / 'scripts/v4' / name).read_bytes()).hexdigest()
+                                          for name in ('attention.py', 'parameters.py')}
     signature = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode() + source_digest.encode()).hexdigest()
     config_file = out / 'run_config.json'
     if config_file.exists():

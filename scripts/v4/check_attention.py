@@ -30,7 +30,7 @@ def check_torch(params, prefix, actions, positions, mask, condition, scene, pair
 
     prefix, actions, positions, mask, condition = map(tensor, (prefix, actions, positions, mask, condition))
     scene = TorchScene(*map(tensor, scene))
-    pairs = tuple(map(tensor, pairs))
+    pairs = (tensor(pairs[0]).long(), tensor(pairs[1]).long(), tensor(pairs[2]))
     keys = pairs[0][:, None, :].expand(-1, 2, -1)
     layers = split_layers(params["layers"])
     with torch.no_grad():

@@ -15,7 +15,7 @@ GRID = 16
 PINNED_GEMMA_SHA256 = "7e42ada4ae7e9995f0ef3e33a0c224758323c2015e2d9d72ec15726a8a001d2a"
 
 
-def preprocess_rgbd_observation(rng, observation, *, train):
+def preprocess_rgbd_observation(rng, observation, *, train, global_size=None, start=0):
     """Use the native resize and masks once, with photometric augmentation only."""
     prepared = model.preprocess_observation(None, observation, train=False)
     if not train:
@@ -24,7 +24,8 @@ def preprocess_rgbd_observation(rng, observation, *, train):
     jitter = augmax.Chain(augmax.ColorJitter(brightness=.3, contrast=.4, saturation=.5))
     images = {}
     for view_id, (name, image) in enumerate(prepared.images.items()):
-        keys = jax.random.split(jax.random.fold_in(rng, view_id), image.shape[0])
+        keys = jax.random.split(jax.random.fold_in(rng, view_id), global_size or image.shape[0])
+        keys = keys[start:start + image.shape[0]]
         colored = 2 * jax.vmap(jitter)(keys, (image + 1) / 2) - 1
         images[name] = jnp.where(prepared.image_masks[name][:, None, None, None], colored, image)
     return prepared.replace(images=images)
